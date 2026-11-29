@@ -47,8 +47,8 @@ Install the Raspberry Pi Pico VS Code extension with **Pico SDK 2.3.0**, ARM too
 From a terminal in `src/`:
 
 ```powershell
-cmake --preset pico-w-2023
-cmake --build --preset pico-w-2023 --parallel
+cmake --preset pico-w
+cmake --build --preset pico-w --parallel
 ```
 
 For the official Pico W use `pico-w` in both commands. The presets maintain separate build directories. Generated files should appear below `src/build/<preset>/` and include `dc-ogx-w.uf2` and `dc-ogx-w-<board>.ogxw` on successful packaging.
