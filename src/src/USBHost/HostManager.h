@@ -2,6 +2,7 @@
 #define _HOST_MANAGER_H_
 
 #include <cstdint>
+#include <cstdio>
 #include <memory>	
 #include <hardware/regs/usb.h>
 #include <hardware/irq.h>
@@ -12,8 +13,8 @@
 #include "Board/board_api.h"
 #include "Board/ogxm_log.h"
 #include "Input/InputSlot.h"
-#if defined(OGXM_BOARD_USES_PICO_W_FIRMWARE) && defined(CONFIG_EN_USB_HOST)
-#include "pio_usb.h"
+#if defined(CONFIG_EN_USB_HOST)
+#include "Board/PioHostFrame.h"
 #endif
 #include "UserSettings/UserSettings.h"
 #include "USBDevice/DeviceDriver/DeviceDriverTypes.h"
@@ -29,23 +30,35 @@
 #include "USBHost/HostDriver/PS5/PS5.h"
 #include "USBHost/HostDriver/PS4/PS4.h"
 #include "USBHost/HostDriver/PS3/PS3.h"
-#include "USBHost/HostDriver/SwitchPro/SwitchPro.h"
-#include "USBHost/HostDriver/XInput/XboxOne.h"
 #include "USBHost/HostDriver/PSClassic/PSClassic.h"
 #include "USBHost/HostDriver/DInput/DInput.h"
 #include "USBHost/HostDriver/SwitchWired/SwitchWired.h"
+#include "USBHost/HostDriver/SwitchPro/SwitchPro.h"
 #include "USBHost/HostDriver/SwitchPro/Switch2ProHost.h"
+#include "USBHost/HostDriver/XInput/XboxOne.h"
 #include "USBHost/HostDriver/XInput/Xbox360.h"
 #include "USBHost/HostDriver/XInput/Xbox360W.h"
 #include "USBHost/HostDriver/XInput/XboxOG.h"
 #include "USBHost/HostDriver/N64/N64.h"
 #include "USBHost/HostDriver/HIDGeneric/HIDGeneric.h"
-#include "USBHost/HostDriver/GameSirG7Pro/GameSirG7Pro.h"
 #include "USBHost/HostDriver/VictrixGambit/VictrixGambit.h"
+#include "USBHost/HostDriver/XboxNano/XboxNano.h"
+#include "USBHost/HostDriver/GameSirG7Pro/GameSirG7Pro.h"
+#if defined(CONFIG_OGXM_DEBUG)
+#include "USBHost/HostDriver/FlydigiApex4Wukong/FlydigiApex4Wukong.h"
+#include "USBHost/HostDriver/GameSirCyclone2/GameSirCyclone2.h"
+#endif
 
-/** Per USB device: TinyUSB HID instance indices and XInput instance indices are separate namespaces
- *  (both often start at 0). Reserve [0 .. MAX_GAMEPADS-1] for HID and [MAX_GAMEPADS .. 2*MAX-1] for XInput. */
-#define MAX_INTERFACES (MAX_GAMEPADS + OGXM_TUH_XINPUT_INSTANCES)
+/** TinyUSB allocates HID instances for more than just physical pads.
+ * In particular MAX_GAMEPADS=1 may coexist with CFG_TUH_HID=4. Use the
+ * real class capacities so a complete Nano HID interface at index 1..3
+ * is not silently dropped in favor of a different report path. */
+#if defined(CFG_TUH_HID) && CFG_TUH_HID > 0
+#define OGXM_HOST_HID_SLOTS CFG_TUH_HID
+#else
+#define OGXM_HOST_HID_SLOTS MAX_GAMEPADS
+#endif
+#define MAX_INTERFACES (OGXM_HOST_HID_SLOTS + OGXM_TUH_XINPUT_INSTANCES)
 
 class HostManager 
 {
@@ -106,10 +119,9 @@ public:
 			}
 		}
 
-
 		/* One physical pad on a composite that exposes both XInput and HID (e.g. some third-party
-		 * controllers): share gamepad index. Multiple XInput interfaces (Xbox 360 wireless dongle)
-		 * must each get their own slot — do not reuse across same class. */
+		 * controllers): share gamepad index. Xbox 360 wireless receiver: 4 XInput interfaces share
+		 * one gamepad when MAX_GAMEPADS is 1. */
 		uint8_t gp_idx = INVALID_IDX;
 		if (device_slot.address == address)
 		{
@@ -127,7 +139,21 @@ public:
 				const bool complementary =
 					(dclass == DriverClass::HID && other.driver_class == DriverClass::XINPUT) ||
 					(dclass == DriverClass::XINPUT && other.driver_class == DriverClass::HID);
-				if (complementary)
+				const bool xbox360w_sibling =
+					(driver_type == HostDriverType::XBOX360W &&
+					 other.host_driver_type == HostDriverType::XBOX360W);
+#if defined(CONFIG_OGXM_DEBUG)
+				const bool flydigi_probe_sibling =
+					(driver_type == HostDriverType::FLYDIGI_APEX4_WUKONG &&
+					 other.host_driver_type == HostDriverType::FLYDIGI_APEX4_WUKONG);
+				const bool cyclone2_probe_sibling =
+					(driver_type == HostDriverType::GAMESIR_CYCLONE2 &&
+					 other.host_driver_type == HostDriverType::GAMESIR_CYCLONE2);
+#else
+				const bool flydigi_probe_sibling = false;
+				const bool cyclone2_probe_sibling = false;
+#endif
+				if (complementary || xbox360w_sibling || flydigi_probe_sibling || cyclone2_probe_sibling)
 				{
 					gp_idx = other.gamepad_idx;
 					break;
@@ -146,8 +172,58 @@ public:
 		Interface& interface = device_slot.interfaces[si];
 
 		debug_printf("Attempting to allocate driver for index %d\n", gp_idx);
+#if defined(CONFIG_OGXM_DEBUG)
+		{
+			uint16_t vid = 0, pid = 0;
+			(void)tuh_vid_pid_get(address, &vid, &pid);
+			const char* type_name = "UNKNOWN";
+			switch (driver_type) {
+				case HostDriverType::SWITCH_PRO: type_name = "SWITCH_PRO"; break;
+				case HostDriverType::SWITCH_PRO_2: type_name = "SWITCH_PRO_2"; break;
+				case HostDriverType::SWITCH: type_name = "SWITCH"; break;
+				case HostDriverType::GAMESIR_CYCLONE2: type_name = "GAMESIR_CYCLONE2"; break;
+				case HostDriverType::XBOX_NANO: type_name = "XBOX_NANO"; break;
+				case HostDriverType::GAMESIR_G7_PRO: type_name = "GAMESIR_G7_PRO"; break;
+				case HostDriverType::VICTRIX_GAMBIT: type_name = "VICTRIX_GAMBIT"; break;
+				case HostDriverType::XBOX360: type_name = "XBOX360"; break;
+				case HostDriverType::XBOXONE: type_name = "XBOXONE"; break;
+				case HostDriverType::XBOX360W: type_name = "XBOX360W"; break;
+				case HostDriverType::DINPUT: type_name = "DINPUT"; break;
+				case HostDriverType::PS4: type_name = "PS4"; break;
+				case HostDriverType::PS5: type_name = "PS5"; break;
+				case HostDriverType::PS3: type_name = "PS3"; break;
+				case HostDriverType::FLYDIGI_APEX4_WUKONG: type_name = "FLYDIGI_APEX4_WUKONG"; break;
+				case HostDriverType::HID_GENERIC: type_name = "HID_GENERIC"; break;
+				default: break;
+			}
+			debug_printf("[USB DRIVER SELECT] addr=%u instance=%u path=%s VID=%04X PID=%04X type=%s\n",
+			             static_cast<unsigned>(address), static_cast<unsigned>(instance),
+			             dclass == DriverClass::XINPUT ? "XINPUT" : "HID",
+			             vid, pid, type_name);
+			if (driver_type == HostDriverType::SWITCH_PRO &&
+			    GameSirCyclone2Host::is_known_id(vid, pid)) {
+				debug_printf("*** WRONG DRIVER SELECTION *** selected=SWITCH_PRO for Cyclone 2 XInput ID\n");
+			}
+			if (driver_type == HostDriverType::SWITCH_PRO &&
+			    GameSirCyclone2Host::should_claim(vid, pid)) {
+				debug_printf("*** NOTE *** SWITCH_PRO selected but Cyclone should_claim — claim redirect expected\n");
+			}
+			if (driver_type == HostDriverType::GAMESIR_CYCLONE2 && vid == 0x057E && pid == 0x2009) {
+				debug_printf("[CYCLONE2] Switch NS personality claimed by dedicated driver\n");
+			}
+			if (driver_type == HostDriverType::GAMESIR_CYCLONE2 && vid == 0x054C && pid == 0x09CC) {
+				debug_printf("[CYCLONE2] DS4 personality claimed by dedicated driver\n");
+			}
+			if (driver_type == HostDriverType::GAMESIR_CYCLONE2 && vid == 0x3537 && pid == 0x0575) {
+				debug_printf("[CYCLONE2] HID personality claimed — PASSIVE probe (no app OUT)\n");
+			}
+			if (driver_type == HostDriverType::PS4 &&
+			    GameSirCyclone2Host::should_claim(vid, pid)) {
+				debug_printf("*** NOTE *** PS4 selected but Cyclone should_claim — claim redirect expected\n");
+			}
+		}
+#endif
 
-		// Existing reference USB controller families; instantiate only for matching devices.
 		switch (driver_type)
 		{
 			case HostDriverType::PS5:
@@ -162,51 +238,94 @@ public:
 				debug_printf("PS3 Loaded\n"); fflush(stdout);
 				interface.driver = std::make_unique<PS3Host>(gp_idx);
 				break;
+			case HostDriverType::DINPUT:
+				debug_printf("DINPUT Loaded\n"); fflush(stdout);
+				interface.driver = std::make_unique<DInputHost>(gp_idx);
+				break;
+			case HostDriverType::GAMESIR_G7_PRO:
+				/* Skip vendor/config HID (0xFFF0) — only claim Game Pad usage. */
+				if (report_desc && desc_len && !is_hid_gamepad(report_desc, desc_len)) {
+					debug_printf("GAMESIR G7 PRO skip non-gamepad HID iface (desc_len=%u)\n",
+					             static_cast<unsigned>(desc_len));
+					return false;
+				}
+				debug_printf("GAMESIR G7 PRO Loaded\n"); fflush(stdout);
+				interface.driver = std::make_unique<GameSirG7ProHost>(gp_idx);
+				break;
+			case HostDriverType::SWITCH:
+				debug_printf("SWITCH Loaded\n"); fflush(stdout);
+				interface.driver = std::make_unique<SwitchWiredHost>(gp_idx);
+				break;
+			case HostDriverType::SWITCH_PRO_2:
+				debug_printf("SWITCH PRO 2 Loaded\n"); fflush(stdout);
+				interface.driver = std::make_unique<Switch2ProHost>(gp_idx);
+				break;
 			case HostDriverType::SWITCH_PRO:
 				debug_printf("SWITCH PRO Loaded\n"); fflush(stdout);
 				interface.driver = std::make_unique<SwitchProHost>(gp_idx);
+				break;
+			case HostDriverType::N64:
+				debug_printf("N64 Loaded\n"); fflush(stdout);
+				interface.driver = std::make_unique<N64Host>(gp_idx);
+				break;
+#if defined(CONFIG_OGXM_DEBUG)
+			case HostDriverType::FLYDIGI_APEX4_WUKONG:
+				debug_printf("FLYDIGI APEX4 WUKONG PROBE Loaded\n"); fflush(stdout);
+				interface.driver = std::make_unique<FlydigiApex4WukongHost>(gp_idx);
+				break;
+			case HostDriverType::GAMESIR_CYCLONE2:
+				debug_printf("GAMESIR CYCLONE 2 Loaded\n"); fflush(stdout);
+				interface.driver = std::make_unique<GameSirCyclone2Host>(gp_idx);
+				break;
+#endif
+			case HostDriverType::PSCLASSIC:
+				debug_printf("PSCLASSIC Loaded\n"); fflush(stdout);
+				interface.driver = std::make_unique<PSClassicHost>(gp_idx);
+				break;
+			case HostDriverType::XBOXOG:
+				debug_printf("XBOXOG Loaded\n"); fflush(stdout);
+				interface.driver = std::make_unique<XboxOGHost>(gp_idx);
 				break;
 			case HostDriverType::XBOXONE:
 				debug_printf("XBOXONE Loaded\n"); fflush(stdout);
 				interface.driver = std::make_unique<XboxOneHost>(gp_idx);
 				break;
-			case HostDriverType::XBOX360:
-				interface.driver = std::make_unique<Xbox360Host>(gp_idx);
-				break;
-			case HostDriverType::XBOX360W:
-				interface.driver = std::make_unique<Xbox360WHost>(gp_idx);
-				break;
-			case HostDriverType::XBOXOG:
-				interface.driver = std::make_unique<XboxOGHost>(gp_idx);
-				break;
-			case HostDriverType::DINPUT:
-				interface.driver = std::make_unique<DInputHost>(gp_idx);
-				break;
-			case HostDriverType::SWITCH:
-				interface.driver = std::make_unique<SwitchWiredHost>(gp_idx);
-				break;
-			case HostDriverType::SWITCH_PRO_2:
-				interface.driver = std::make_unique<Switch2ProHost>(gp_idx);
-				break;
-			case HostDriverType::PSCLASSIC:
-				interface.driver = std::make_unique<PSClassicHost>(gp_idx);
-				break;
-			case HostDriverType::N64:
-				interface.driver = std::make_unique<N64Host>(gp_idx);
-				break;
-			case HostDriverType::GAMESIR_G7_PRO:
-				if (!is_hid_gamepad(report_desc, desc_len)) return false;
-				interface.driver = std::make_unique<GameSirG7ProHost>(gp_idx);
+			case HostDriverType::XBOX_NANO:
+				// This is the actual host-driver factory (NOT the debug name switch).
+				// Both TinyUSB HID and Xbox vendor/GIP callbacks select this case for
+				// the exact 045e:0b4e device. Bind the parser to the owning class.
+				if (dclass == DriverClass::HID && report_desc && desc_len &&
+				    !XboxNanoHost::is_gamepad_descriptor(report_desc, desc_len)) {
+					// A partial or unknown descriptor must not own the pad.
+					printf("[Nano USB] unsupported HID descriptor addr=%u if=%u len=%u\n",
+					       unsigned(address),unsigned(instance),unsigned(desc_len));
+					return false;
+				}
+				debug_printf("XBOX_NANO Loaded (%s)\n", dclass == DriverClass::XINPUT ? "XINPUT" : "HID");
+				interface.driver = std::make_unique<XboxNanoHost>(gp_idx, dclass == DriverClass::XINPUT);
 				break;
 			case HostDriverType::VICTRIX_GAMBIT:
+				debug_printf("VICTRIX GAMBIT Loaded\n"); fflush(stdout);
 				interface.driver = std::make_unique<VictrixGambitHost>(gp_idx);
 				break;
+			case HostDriverType::XBOX360:
+				debug_printf("XBOX360 Loaded\n"); fflush(stdout);
+				interface.driver = std::make_unique<Xbox360Host>(gp_idx);
+				break;
+			case HostDriverType::XBOX360W: //Composite device, takes up all 4 gamepads when mounted
+				debug_printf("XBOX360W Loaded\n"); fflush(stdout);
+				interface.driver = std::make_unique<Xbox360WHost>(gp_idx);
+				break;
 			default:
-				if (dclass != DriverClass::HID || desc_len > 512 || !is_hid_gamepad(report_desc, desc_len))
+				if (is_hid_gamepad(report_desc, desc_len))
+				{
+					interface.driver = std::make_unique<HIDHost>(gp_idx);
+					debug_printf("HIDHOST Loaded\n"); fflush(stdout);
+				}
+				else
 				{
 					return false;
 				}
-				interface.driver = std::make_unique<HIDHost>(gp_idx);
 				break;
 		}
 
@@ -225,8 +344,9 @@ public:
 		interface.gamepad_idx = gp_idx;
 		interface.gamepad = gamepads_[gp_idx];
 		// Wii U GC adapter: Xbox controllers report positive Y for up; Nintendo use negative
-		const bool xbox_stick_y = (driver_type == HostDriverType::VICTRIX_GAMBIT || driver_type == HostDriverType::XBOXONE || driver_type == HostDriverType::XBOX360
-			|| driver_type == HostDriverType::XBOX360W || driver_type == HostDriverType::XBOXOG);
+		const bool xbox_stick_y = (driver_type == HostDriverType::XBOXONE || driver_type == HostDriverType::XBOX360
+			|| driver_type == HostDriverType::XBOX360W || driver_type == HostDriverType::XBOXOG
+			|| driver_type == HostDriverType::VICTRIX_GAMBIT);
 		interface.gamepad->set_stick_y_positive_is_up(xbox_stick_y);
 		interface.driver->initialize(*interface.gamepad, device_slot.address, instance, report_desc, desc_len);
 
@@ -237,6 +357,18 @@ public:
 			                   "HostManager::setup_driver");
 		}
 
+#if defined(CONFIG_OGXM_DEBUG)
+		/* Passive 360-style 045E:028E may be APEX 4 in PC/XInput mode — log USB tree only; do not claim. */
+		if (driver_type == HostDriverType::XBOX360)
+		{
+			uint16_t vid = 0, pid = 0;
+			if (tuh_vid_pid_get(address, &vid, &pid) && vid == 0x045E && pid == 0x028E)
+			{
+				FlydigiApex4WukongHost::log_xinput_candidate(address, instance);
+			}
+		}
+#endif
+
 		record_usb_host_input_activity();
 		return true;
 	}
@@ -245,7 +377,11 @@ public:
 	{
 		record_usb_host_input_activity();
 
-		/* Same physical pad often exposes XInput + PS HID. Both were calling set_pad_in() on one Gamepad:
+		/* DS4/DS5 with HID + XInput: prefer the PS HID interface.
+         * DO NOT drop Xbox Nano XInput native 0x01 reports: the HID companion
+         * may be control-only or incomplete. XboxNanoHost arbitrates actual
+         * decoded full-state reports and keeps HID as fallback.
+         * Same physical pad often exposes XInput + PS HID. Both were calling set_pad_in() on one Gamepad:
 		 * inverted sticks, missed input, and flaky state. Prefer HID for DS4/DS5; drop XInput *processing*
 		 * only (still re-arm IN below). */
 		if (dclass == DriverClass::XINPUT)
@@ -259,7 +395,8 @@ public:
 				for (const auto& iface : device_slot.interfaces)
 				{
 					if (iface.driver && iface.driver_class == DriverClass::HID &&
-					    (iface.host_driver_type == HostDriverType::PS4 || iface.host_driver_type == HostDriverType::PS5))
+                    (iface.host_driver_type == HostDriverType::PS4 ||
+                     iface.host_driver_type == HostDriverType::PS5))
 					{
 						(void)report;
 						(void)len;
@@ -278,7 +415,10 @@ public:
 		}
 		for (auto& device_slot : device_slots_)
 		{
-			if (device_slot.address != address) continue;
+			if (device_slot.address != address)
+			{
+				continue;
+			}
 			HostDriver* driver = device_slot.interfaces[si].driver.get();
 			Gamepad* gamepad = device_slot.interfaces[si].gamepad;
 			if (!driver || !gamepad)
@@ -298,6 +438,11 @@ public:
 			}
 			if (driver && gamepad)
 			{
+				const uint8_t gp_idx = device_slot.interfaces[si].gamepad_idx;
+				const HostDriverType ht = device_slot.interfaces[si].host_driver_type;
+				InputSlot::log_hid_rx_route(address, instance,
+				                            (len > 0 && report) ? report[0] : 0, len,
+				                            gp_idx, ht);
 				driver->process_report(*gamepad, address, instance, report, len);
 			}
 			break;
@@ -391,16 +536,22 @@ public:
 			/* Composite "PS4 mode" pads often expose both XInput (GIP) and HID. Sending Xbox rumble +
 			 * PS4 HID output together breaks many third-party firmwares (input dies after a few seconds). */
 			bool ps_style_hid = false;
+			bool has_xinput = false;
 			for (const auto& iface : device_slot.interfaces)
 			{
-				if (!iface.driver || iface.driver_class != DriverClass::HID)
+				if (!iface.driver)
 				{
 					continue;
 				}
-				if (iface.host_driver_type == HostDriverType::PS4 || iface.host_driver_type == HostDriverType::PS5)
+				if (iface.driver_class == DriverClass::XINPUT)
+				{
+					has_xinput = true;
+				}
+				if (iface.driver_class == DriverClass::HID &&
+				    (iface.host_driver_type == HostDriverType::PS4 ||
+                     iface.host_driver_type == HostDriverType::PS5))
 				{
 					ps_style_hid = true;
-					break;
 				}
 			}
 			for (uint8_t i = 0; i < MAX_INTERFACES; ++i)
@@ -410,16 +561,48 @@ public:
 				{
 					continue;
 				}
-				if (iface.host_driver_type == HostDriverType::XBOX360W) {
+				if (iface.host_driver_type == HostDriverType::XBOX360W)
+				{
 					tuh_xinput::service_wireless_ports(device_slot.address);
 				}
-				/* PS4-only (no GIP): 200 ms OUT refresh is OK. Composite pads choke if we OUT at 200 ms —
-				 * use rare keepalive + init + console-driven updates only. */
+				/* A stalled Xbox/Nano interrupt-IN pipe must be rearmed when idle.
+				 * The previous compile workaround accidentally removed this safety path.
+				 * service_gip only submits if the endpoint is not already owned. */
+				if (iface.driver_class == DriverClass::XINPUT &&
+				    (iface.host_driver_type == HostDriverType::XBOX_NANO ||
+				     iface.host_driver_type == HostDriverType::XBOXONE ||
+				     iface.host_driver_type == HostDriverType::VICTRIX_GAMBIT))
+				    tuh_xinput::service_gip(device_slot.address, iface.usb_instance);
+				/* The Nano can instead bind as HID: rearm its input only if TinyUSB
+				 * reports the endpoint ready, without disrupting active transfers. */
+				if (iface.driver_class == DriverClass::HID &&
+				    iface.host_driver_type == HostDriverType::XBOX_NANO &&
+				    tuh_hid_receive_ready(device_slot.address, iface.usb_instance))
+				    InputSlot::note_rearm(tuh_hid_receive_report(device_slot.address, iface.usb_instance));
+				if (iface.host_driver_type == HostDriverType::XBOX_NANO) {
+                    // Nano feedback is local consumption only. Its IN recovery
+                    // above is asynchronous; no nested host task or SOF needed.
+                    if (iface.gamepad->new_pad_out() || iface.gamepad->has_rumble())
+                        iface.driver->send_feedback(*iface.gamepad, device_slot.address, iface.usb_instance);
+                    continue;
+                }
+				/* Pure first-party DS4 (HID only): 200 ms OUT refresh. Was incorrectly gated on
+				 * !ps_style_hid, which is never true for a PS4 iface — so pure DS4 never got periodic
+				 * OUT and relied on rare composite keepalive / rumble only (#47 Pico W). */
 				const bool ps4_hid_periodic =
 					iface.driver_class == DriverClass::HID && iface.host_driver_type == HostDriverType::PS4 &&
-					!ps_style_hid;
+					!has_xinput;
+				/* PS3: invoke send_feedback on timer; driver rate-limits OUT to 1 Hz on PIO USB. */
+				const bool ps3_hid_periodic =
+					iface.driver_class == DriverClass::HID && iface.host_driver_type == HostDriverType::PS3;
+				/* Switch Pro / Pro 2: init steps and idle rumble keepalive need periodic OUT on PIO USB. */
+				const bool switch_pro_hid_periodic =
+					iface.driver_class == DriverClass::HID &&
+					(iface.host_driver_type == HostDriverType::SWITCH_PRO ||
+					 iface.host_driver_type == HostDriverType::SWITCH_PRO_2);
+				/* Composite XInput+PS4 HID: rare keepalive only (200 ms OUT chokes many third-party pads). */
 				bool ps4_composite_keepalive = false;
-				if (ps_style_hid && iface.driver_class == DriverClass::HID &&
+				if (has_xinput && ps_style_hid && iface.driver_class == DriverClass::HID &&
 				    iface.host_driver_type == HostDriverType::PS4 && iface.gamepad_idx < MAX_GAMEPADS)
 				{
 					const uint8_t gi = iface.gamepad_idx;
@@ -429,17 +612,8 @@ public:
 						ps4_composite_keepalive = true;
 					}
 				}
-				// Startup must run before the console has sent its first rumble report.
-				const bool switch_initializing =
-					iface.driver_class == DriverClass::HID &&
-					(iface.host_driver_type == HostDriverType::SWITCH_PRO ||
-					 iface.host_driver_type == HostDriverType::SWITCH_PRO_2) &&
-					static_cast<SwitchProHost*>(iface.driver.get())->needs_service();
-				// PS3Host limits its own idle LED/rumble keepalive to once per second.
-				const bool ps3_keepalive = iface.driver_class == DriverClass::HID &&
-					iface.host_driver_type == HostDriverType::PS3;
 				if (!(iface.gamepad->new_pad_out() || iface.gamepad->has_rumble() || ps4_hid_periodic ||
-				      ps4_composite_keepalive || switch_initializing || ps3_keepalive))
+				      ps3_hid_periodic || switch_pro_hid_periodic || ps4_composite_keepalive))
 				{
 					continue;
 				}
@@ -449,9 +623,9 @@ public:
 				}
 				iface.driver->send_feedback(*iface.gamepad, device_slot.address, iface.usb_instance);
 				tuh_task();
-#if defined(OGXM_BOARD_USES_PICO_W_FIRMWARE) && defined(CONFIG_EN_USB_HOST)
+#if defined(CONFIG_EN_USB_HOST)
 				/* Nested tuh_task during OUT must not starve PIO USB SOF or wired IN dies in ~1–2 s. */
-				pio_usb_host_frame();
+				PioHostFrame::foreground();
 #endif
 			}
 		}
@@ -472,11 +646,9 @@ public:
 			}
 			Interface& iface = device_slot.interfaces[si];
 			const uint8_t cleared_gamepad_idx = iface.gamepad_idx;
-			if (iface.driver && iface.gamepad) {
-				iface.driver->disconnect_cb(*iface.gamepad, address, iface.usb_instance);
-			}
-			if (iface.host_driver_type == HostDriverType::VICTRIX_GAMBIT) {
-				tuh_xinput::cancel_gip_control(address);
+			if (iface.driver && iface.gamepad)
+			{
+				iface.driver->disconnect_cb(*iface.gamepad, address, instance);
 			}
 			iface.driver.reset();
 			iface.driver_class = DriverClass::NONE;
@@ -589,6 +761,7 @@ public:
 		return INVALID_IDX;
 	}
 
+	/** Live Switch Pro / Switch 2 Pro host driver for async bulk bring-up callbacks. */
 	inline SwitchProHost* get_switch_pro_host(uint8_t address, uint8_t instance) const
 	{
 		const uint8_t si = host_storage_index(DriverClass::HID, instance);
@@ -665,9 +838,9 @@ private:
 			{
 				return INVALID_IDX;
 			}
-			return static_cast<uint8_t>(MAX_GAMEPADS + tinusb_instance);
+			return static_cast<uint8_t>(OGXM_HOST_HID_SLOTS + tinusb_instance);
 		}
-		if (tinusb_instance >= MAX_GAMEPADS)
+		if (tinusb_instance >= OGXM_HOST_HID_SLOTS)
 		{
 			return INVALID_IDX;
 		}
@@ -783,14 +956,12 @@ private:
 	bool is_hid_gamepad(const uint8_t* report_desc, uint16_t desc_len)
 	{
 		std::array<uint8_t, 6> start_bytes = { 0x05, 0x01, 0x09, 0x05, 0xA1, 0x01 };
-		if (report_desc == nullptr || desc_len < start_bytes.size())
+		if (desc_len < start_bytes.size())
 		{
 			return false;
 		}
 		for (size_t i = 0; i < start_bytes.size(); ++i)
 		{
-			// Generic Desktop Joystick (04) and Game Pad (05) share this parser.
-			if (i == 3 && report_desc[i] == 0x04) continue;
 			if (report_desc[i] != start_bytes[i])
 			{
 				return false;
@@ -837,17 +1008,6 @@ private:
 // // #include "USBHost/HostDriver/SwitchWired/SwitchWired.h"
 // // #include "USBHost/HostDriver/SwitchPro/SwitchPro.h"
 // #include "USBHost/HostDriver/XInput/XboxOne.h"
-#include "USBHost/HostDriver/PSClassic/PSClassic.h"
-#include "USBHost/HostDriver/DInput/DInput.h"
-#include "USBHost/HostDriver/SwitchWired/SwitchWired.h"
-#include "USBHost/HostDriver/SwitchPro/Switch2ProHost.h"
-#include "USBHost/HostDriver/XInput/Xbox360.h"
-#include "USBHost/HostDriver/XInput/Xbox360W.h"
-#include "USBHost/HostDriver/XInput/XboxOG.h"
-#include "USBHost/HostDriver/N64/N64.h"
-#include "USBHost/HostDriver/HIDGeneric/HIDGeneric.h"
-#include "USBHost/HostDriver/GameSirG7Pro/GameSirG7Pro.h"
-#include "USBHost/HostDriver/VictrixGambit/VictrixGambit.h"
 // #include "USBHost/HostDriver/XInput/Xbox360.h"
 // #include "USBHost/HostDriver/XInput/Xbox360W.h"
 // #include "USBHost/HostDriver/XInput/XboxOG.h"
@@ -1176,7 +1336,7 @@ private:
 // 	bool is_hid_gamepad(const uint8_t* report_desc, uint16_t desc_len)
 // 	{
 // 		std::array<uint8_t, 6> start_bytes = { 0x05, 0x01, 0x09, 0x05, 0xA1, 0x01 };
-// 		if (report_desc == nullptr || desc_len < start_bytes.size())
+// 		if (desc_len < start_bytes.size())
 // 		{
 // 			return false;
 // 		}

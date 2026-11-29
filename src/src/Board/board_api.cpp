@@ -9,7 +9,7 @@
 #include "tusb.h"
 
 #if defined(CONFIG_EN_USB_HOST)
-#include "pio_usb.h"
+#include "Board/PioHostFrame.h"
 #endif
 
 #include "Board/Config.h"
@@ -30,18 +30,24 @@ uint32_t tusb_time_millis_api(void) {
     return time_us_32() / 1000u;
 }
 
-// Overrides TinyUSB's weak default (busy-wait on millis only). With PIO USB host and
-// skip_alarm_pool there is no hardware 1 kHz SOF interrupt — pio_usb_host_frame() must run
-// about once per millisecond. Enumeration calls tusb_time_delay_ms_api() for 50+ ms resets
-// from inside tuh_task(); without servicing PIO here, SOFs stop and control transfers fail
-// ("Enumeration attempt N" retries, controller never works).
+// TinyUSB host enumeration contains synchronous reset/debounce waits (50 +
+// 450 ms in the pinned reference). On the device-only Pico W build the
+// console and host share Core0. Preserve USB timing but service pending
+// console events during host-only waits; never recurse from a device callback.
 void tusb_time_delay_ms_api(uint32_t ms) {
     const uint32_t start = tusb_time_millis_api();
     while ((tusb_time_millis_api() - start) < ms) {
 #if defined(CONFIG_EN_USB_HOST)
-        pio_usb_host_frame();
+        PioHostFrame::foreground();
         const uint32_t now = tusb_time_millis_api();
         while (tusb_time_millis_api() == now) {
+#if defined(OGXM_BOARD_USES_PICO_W_FIRMWARE) && defined(CONFIG_OGXM_USB_DEVICE_ONLY)
+            if (PioHostFrame::in_core0_host_task() && tud_inited() && tud_task_event_ready()) {
+                PioHostFrame::console_service_active = true;
+                tud_task_ext(0, false);
+                PioHostFrame::console_service_active = false;
+            }
+#endif
             tight_loop_contents();
         }
 #endif
@@ -129,17 +135,11 @@ void init_bluetooth() {
 
 //Call on core0 before any other method
 void init_board() {
-    // A required clock either configures exactly or panics in the Pico SDK.
-    // The previous /2 fallback was unreachable with required=true.
-    set_sys_clock_khz(SYSCLOCK_KHZ, true);
-
-#if defined(CONFIG_OGXM_BOARD_PI_PICO2W)
-    // Verify the actual sysclk before bringing up USB, PIO or the radio.
-    // Never continue with a silently reduced clock on the Pico 2 W.
-    if (clock_get_hz(clk_sys) != (uint32_t)SYSCLOCK_KHZ * 1000u) {
-        panic("Pico 2 W system clock differs from requested SYSCLOCK_KHZ");
+    if (!set_sys_clock_khz(SYSCLOCK_KHZ, true)) {
+        if (!set_sys_clock_khz((SYSCLOCK_KHZ / 2), true)) {
+            panic("Failed to set sys clock");
+        }
     }
-#endif
 
     stdio_init_all();
 

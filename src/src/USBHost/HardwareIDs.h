@@ -463,6 +463,8 @@ static const HardwareID GAMESIR_CYCLONE2_IDS[] =
 };
 #endif
 
+static const HardwareID XBOX_NANO_IDS[] = { {0x045E, 0x0B4E} };
+
 struct HostTypeMap
 {
     const HardwareID* ids;
@@ -472,6 +474,7 @@ struct HostTypeMap
 
 static const HostTypeMap HOST_TYPE_MAP[] = 
 {
+    { XBOX_NANO_IDS, sizeof(XBOX_NANO_IDS)/sizeof(HardwareID), HostDriverType::XBOX_NANO },
     { GAMESIR_G7_PRO_IDS, sizeof(GAMESIR_G7_PRO_IDS) / sizeof(HardwareID), HostDriverType::GAMESIR_G7_PRO },
 #if defined(CONFIG_OGXM_DEBUG)
     /* Before DINPUT so dedicated probes claim known IDs first. */

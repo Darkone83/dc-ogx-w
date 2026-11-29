@@ -18,6 +18,7 @@ struct State {
     HostDriverType physical_driver{HostDriverType::UNKNOWN};
     /** Protocol label for logs (SWITCH / DS4 / XINPUT / …); may differ from physical_driver. */
     const char* protocol{"NONE"};
+    uint16_t vendor_id{0}, product_id{0};
 };
 
 const char* transport_name(InputTransport t);

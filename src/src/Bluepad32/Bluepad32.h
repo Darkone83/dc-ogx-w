@@ -34,6 +34,7 @@ namespace bluepad32 {
     HidFlowStats hid_flow_stats(uint32_t now_ms);
     /** True if any Bluetooth gamepad is connected (Classic or LE). */
     bool any_connected();
+    bool nano_connected();
     /** Serialized Core1 radio context only. Wi-Fi source disables scans,
      * incoming connections, reconnects and all physical input callbacks. */
     void set_remote_wifi_mode(bool active);

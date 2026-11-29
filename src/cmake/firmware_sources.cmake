@@ -76,35 +76,46 @@ else()
     )
 endif()
 
-# Reference USB input drivers. Bluetooth and native-output/addon sources above
-# retain the user-confirmed baseline.
+# Native USB host/device sources from OGX-Mini-2026. The shared PicoW.cpp
+# owns the complete reference host path for both carrier radio variants.
 if(DC_OGX_USB_HOST_ENABLED)
     list(APPEND DC_OGX_FIRMWARE_SOURCES
         src/USBHost/tuh_callbacks.cpp
-        src/USBHost/HIDParser/HIDUtils.cpp
-        src/USBHost/HIDParser/HIDJoystick.cpp
-        src/USBHost/HIDParser/HIDReportDescriptorUsages.cpp
-        src/USBHost/HIDParser/HIDReportDescriptorElements.cpp
-        src/USBHost/HIDParser/HIDReportDescriptor.cpp
-        # Curr5 native XInput output uses this unchanged status helper. It does
-        # not instantiate a GameSir USB host driver.
+        # Required by XInputDevice::process() when CONFIG_EN_USB_HOST=1.
+        # This function is defined in the Trace TU even in Release builds.
         src/USBHost/HostDriver/GameSirCyclone2/GameSirCyclone2Trace.cpp
+        src/USBHost/HostDriver/DInput/DInput.cpp
+        src/USBHost/HostDriver/PSClassic/PSClassic.cpp
+        src/USBHost/HostDriver/SwitchWired/SwitchWired.cpp
         src/USBHost/HostDriver/SwitchPro/SwitchPro.cpp
+        src/USBHost/HostDriver/SwitchPro/Switch2ProHost.cpp
         src/USBHost/HostDriver/PS5/PS5.cpp
         src/USBHost/HostDriver/PS4/PS4.cpp
         src/USBHost/HostDriver/PS3/PS3.cpp
+        src/USBHost/HostDriver/N64/N64.cpp
+        src/USBHost/HostDriver/HIDGeneric/HIDGeneric.cpp
+        src/USBHost/HostDriver/XboxNano/XboxNano.cpp
+        src/USBHost/HostDriver/GameSirG7Pro/GameSirG7Pro.cpp
+        src/USBHost/HIDParser/HIDJoystick.cpp
+        src/USBHost/HIDParser/HIDReportDescriptor.cpp
+        src/USBHost/HIDParser/HIDReportDescriptorElements.cpp
+        src/USBHost/HIDParser/HIDReportDescriptorUsages.cpp
+        src/USBHost/HIDParser/HIDUtils.cpp
+        src/USBHost/HostDriver/XInput/XboxOG.cpp
         src/USBHost/HostDriver/XInput/XboxOne.cpp
         src/USBHost/HostDriver/XInput/Xbox360.cpp
         src/USBHost/HostDriver/XInput/Xbox360W.cpp
-        src/USBHost/HostDriver/XInput/XboxOG.cpp
-        src/USBHost/HostDriver/SwitchPro/Switch2ProHost.cpp
-        src/USBHost/HostDriver/DInput/DInput.cpp
-        src/USBHost/HostDriver/HIDGeneric/HIDGeneric.cpp
-        src/USBHost/HostDriver/SwitchWired/SwitchWired.cpp
-        src/USBHost/HostDriver/PSClassic/PSClassic.cpp
-        src/USBHost/HostDriver/N64/N64.cpp
-        src/USBHost/HostDriver/GameSirG7Pro/GameSirG7Pro.cpp
-        src/USBHost/HostDriver/VictrixGambit/VictrixGambit.cpp
         src/USBHost/HostDriver/XInput/tuh_xinput/tuh_xinput.cpp
+        src/USBHost/HostDriver/VictrixGambit/VictrixGambit.cpp
     )
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        # HostManager enables these reference drivers under CONFIG_OGXM_DEBUG.
+        list(APPEND DC_OGX_FIRMWARE_SOURCES
+            src/USBHost/HostDriver/FlydigiApex4Wukong/FlydigiApex4Wukong.cpp
+            src/USBHost/HostDriver/GameSirCyclone2/GameSirCyclone2.cpp
+            src/USBHost/HostDriver/GameSirCyclone2/Cyclone2Ds4Wired.cpp
+            src/USBHost/HostDriver/GameSirCyclone2/Cyclone2SwitchWired.cpp
+            src/USBHost/HostDriver/GameSirCyclone2/Cyclone2HidPassive.cpp
+        )
+    endif()
 endif()

@@ -48,6 +48,7 @@ inline void wired_usb_release_enable_bt_pairing() {}
 #if defined(CONFIG_EN_USB_HOST)
 #include "host/hcd.h"
 #include "pio_usb.h"
+#include "Board/PioHostFrame.h"
 #include "USBHost/HostManager.h"
 #include "Input/InputSlot.h"
 #include <pico/flash.h>
@@ -109,8 +110,12 @@ static void pico_w_usb_sof_timer_start() {
     /* skip_alarm_pool: PIO-USB does not start its own SOF timer. Main-loop + sleep_ms(1) cannot hold 1 kHz
      * SOF under CYW43/BT load — wired input dies in ~1–2 s. Use SDK repeating_timer (separate from
      * the alarm_pool that collides on Pico W) like a dedicated Core1 loop in Wii mode. */
+    // Publish ownership before the repeating timer can interrupt the host core.
+    PioHostFrame::set_timer_owned(true);
     if (add_repeating_timer_us(-1000, pico_w_usb_sof_timer_cb, nullptr, &s_pico_w_usb_sof_timer)) {
         s_pico_w_usb_sof_hw_timer = true;
+    } else {
+        PioHostFrame::set_timer_owned(false);
     }
 }
 
@@ -120,14 +125,19 @@ static void pico_w_usb_sof_timer_stop() {
     }
     cancel_repeating_timer(&s_pico_w_usb_sof_timer);
     s_pico_w_usb_sof_hw_timer = false;
+    PioHostFrame::set_timer_owned(false);
 }
 
-/** Debounce any unplug hint (line / stack / idle) past USB bus reset glitches (10–50 ms). */
-constexpr int32_t USB_UNPLUG_DEBOUNCE_US = 60 * 1000;
-/** If D+/D− never read as SE0 under PIO, IN reports stop when the cable is pulled — detect unplug this way.
- *  Keep high enough that HID pads that only report on change are not mistaken for unplug. */
-constexpr uint32_t USB_UNPLUG_NO_INPUT_MS = 3000;
+/** Debounce any unplug hint (line / stack) past USB bus reset glitches (10–50 ms). */
+constexpr int32_t USB_UNPLUG_DEBOUNCE_US = 750 * 1000;
+/** Idle-input unplug was removed for [#87](https://github.com/MegaCadeDev/OGX-Mini-2026/issues/87):
+ *  report-on-change pads (8BitDo Ultimate 2 2.4 GHz dongle) stop IN while still connected;
+ *  treating that as unplug tore the host down after a few quiet seconds. Physical unplug is
+ *  detected via HCD disconnect and/or TinyUSB dropping the configured device. */
 static bool s_usb_unplug_debounce_armed = false;
+/** A configured pad has been observed this attach cycle. A real disconnect
+ * remains detectable after HostManager has already dropped its mount slot. */
+static bool s_usb_was_configured = false;
 static absolute_time_t s_usb_unplug_debounce_since;
 
 static bool pico_w_tuh_any_device_configured() {
@@ -141,59 +151,126 @@ static bool pico_w_tuh_any_device_configured() {
     return false;
 }
 
-static void pico_w_usb_host_full_stop() {
+// Runtime unplug is not a PIO hardware shutdown. The pinned HCD has no
+// hcd_deinit implementation; restarting would claim the same DMA/SM again.
+// TinyUSB's normal DEVICE_REMOVE event closes endpoints and class drivers.
+static bool s_usb_paused_for_bt = false;
+static void pico_w_usb_release_input() {
+    s_usb_unplug_debounce_armed = false;
+    s_usb_was_configured = false;
+    if (s_bt_new_conn_off_for_usb) {
+        s_bt_new_conn_off_for_usb = false;
+        bluepad32::wired_usb_release_enable_bt_pairing();
+    }
+}
+
+namespace board_api_usbh {
+
+/**
+ * Strong override of the weak empty stub in board_api_usbh.cpp.
+ * Mode switch (store_driver_type → disconnect_all → NVS write → reboot) must
+ * stop the 1 kHz SOF timer and halt Core1 (BTstack) before flash erase/program.
+ */
+void stop_pio_usb_host() {
+    OGXM_LOG("PicoW: terminal USB stop for reboot\n");
+    PioHostFrame::deactivate();
     pico_w_usb_sof_timer_stop();
-    (void)tuh_deinit(BOARD_TUH_RHPORT);
-    s_pio_usb_tuh_inited = false;
+    multicore_reset_core1();
+    sleep_ms(50);
+    if (s_pio_usb_tuh_inited) {
+        (void)tuh_deinit(BOARD_TUH_RHPORT);
+        s_pio_usb_tuh_inited = false;
+    }
     s_usb_line_debounce_armed = false;
     s_usb_unplug_debounce_armed = false;
-    /* GPIO IRQs were suspended for PIO; restore so unplug/plug is visible again without "shorting" the port. */
-    board_api_usbh::enable_host_line_irq_monitoring();
+    s_usb_was_configured = false;
+    enable_host_line_irq_monitoring();
 }
+
+} // namespace board_api_usbh
 
 /**
  * Runs every ~1 ms from Core0 (normal Pico W modes) or from Core1 (GPIO modes that block Core0 in run_task).
  * - If any BT gamepad is connected: PIO USB host is not initialized (wired ignored until BT disconnects).
- * - If a wired device enumerates on the PIO port: disconnect BT pads and block new BT connections until unplugged.
+ * - If the PIO USB host is up (cable line stable / enumerating / mounted): disconnect BT pads and block
+ *   new BT connections until the mounted device is gone. Keep the host initialized across unplug.
+ *   Do not re-enable scans between tuh_init and first mount — that window is when DualShock 4 enumeration fails under CYW43 load (#47).
  */
 static void pico_w_pio_usb_bt_mux_tick() {
     HostManager& hm = HostManager::get_instance();
     const bool bt_active = bluepad32::any_connected();
     const bool wired_mounted = hm.any_mounted();
 
-    /* Only tear down PIO USB host for BT when no wired pad is mounted. Otherwise a slow BT
-     * disconnect after wired takeover (or a stray ACL/device_ready) leaves s_bt_any_connected_cached
-     * true for ~seconds while USB is working — we would tuh_deinit() here and kill wired input
-     * until replug. Wired wins while HostManager still has a device slot. */
-    if (bt_active && !wired_mounted) {
-        if (s_pio_usb_tuh_inited) {
-            pico_w_usb_host_full_stop();
+    /* Before wired attach, an established Bluetooth controller owns input.
+     * After PIO-USB has initialized, do not allow a stale BT connected flag
+     * to tear it down while a Nano is enumerating or re-arming its endpoint.
+     * Normal unmount never destroys the PIO host. */
+    if (bt_active && !s_pio_usb_tuh_inited)
+        return;
+
+    // Also release wired ownership if a device was removed before it ever
+    // finished enumeration. The actual remove event is stronger evidence
+    // than report age or a GPIO sample.
+    if (s_pio_usb_tuh_inited && PioHostFrame::take_remove())
+        s_usb_was_configured = true;
+
+    // A fresh attach is latched in the HCD event hook, not guessed from
+    // input inactivity or a momentary GPIO sample. Keep radio quiet during
+    // enumeration, including reattach to the persistent host.
+    if (s_pio_usb_tuh_inited && PioHostFrame::take_attach()) {
+        if (!s_bt_new_conn_off_for_usb) {
+            bluepad32::wired_usb_takeover_disconnect_bt();
+            s_bt_new_conn_off_for_usb = true;
+        }
+        s_usb_unplug_debounce_armed = false;
+    }
+    // Preserve BT priority when the initialized host is idle. Pause only
+    // its frame pump (never free PIO resources or destroy TinyUSB's queue).
+    if (s_pio_usb_tuh_inited && !s_bt_new_conn_off_for_usb && !wired_mounted &&
+        !pico_w_tuh_any_device_configured() && bt_active) {
+        if (!s_usb_paused_for_bt) {
+            PioHostFrame::deactivate();
+            pico_w_usb_sof_timer_stop();
+            s_usb_paused_for_bt = true;
         }
         return;
     }
+    if (s_usb_paused_for_bt) {
+        s_usb_paused_for_bt = false;
+        PioHostFrame::activate();
+        pico_w_usb_sof_timer_start();
+    }
 
     /* Unplug: pio_usb_bus_get_line_state() uses gpio_get on D+/D− while PIO owns them — often never
-     * reads SE0 when the cable is removed (floating FS-idle), so HCD "connect" stays true. Use any of:
-     * HCD line, TinyUSB configured device gone, or no process_report() for USB_UNPLUG_NO_INPUT_MS. */
+     * reads SE0 when the cable is removed (floating FS-idle), so HCD "connect" can stay true. Prefer
+     * TinyUSB configured-device loss confirmed by HostManager unmount.
+     * Do NOT use "no process_report for N ms" — silent-but-connected pads (#87 Ultimate 2 dongle)
+     * look identical to a pulled cable on that metric and were false-unplugged. */
     if (s_pio_usb_tuh_inited) {
         const bool hcd_line_connected = hcd_port_connect_status(BOARD_TUH_RHPORT);
         board_api_usbh::store_host_line_connected(hcd_line_connected);
+        (void)hcd_line_connected;
 
         const bool tuh_still_has_device = pico_w_tuh_any_device_configured();
-        const uint32_t input_idle_ms = hm.usb_host_input_idle_ms();
-
-        const bool unplug_hint = wired_mounted &&
-            (!hcd_line_connected || !tuh_still_has_device || (input_idle_ms >= USB_UNPLUG_NO_INPUT_MS));
+        if (tuh_still_has_device || wired_mounted)
+            s_usb_was_configured = true;
+        /* A physical disconnect clears HostManager's slot during the unmount
+         * callback, sometimes before this function checks wired_mounted.
+         * Preserve the fact that a device was configured until ownership release.
+         * Require both views to lose the device before releasing BT; a transient
+         * configuration-state change while the host driver remains mounted
+         * must not restart the bus. Do not use HCD glitches or input silence. */
+        const bool unplug_hint = s_usb_was_configured && !tuh_still_has_device && !wired_mounted;
 
         if (unplug_hint) {
             if (!s_usb_unplug_debounce_armed) {
                 s_usb_unplug_debounce_armed = true;
                 s_usb_unplug_debounce_since = get_absolute_time();
             } else if (absolute_time_diff_us(s_usb_unplug_debounce_since, get_absolute_time()) >= USB_UNPLUG_DEBOUNCE_US) {
-                pico_w_usb_host_full_stop();
-                s_bt_new_conn_off_for_usb = false;
-                bluepad32::wired_usb_release_enable_bt_pairing();
-                return;
+                printf("[USB HOST] configured device absent for 750 ms; releasing wired ownership\n");
+                pico_w_usb_release_input();
+                // Keep SOF + the host task alive for a normal re-enumeration.
+                // The Xbox device task continues on every main-loop visit.
             }
         } else {
             s_usb_unplug_debounce_armed = false;
@@ -216,6 +293,13 @@ static void pico_w_pio_usb_bt_mux_tick() {
         if (absolute_time_diff_us(s_usb_line_high_since, get_absolute_time()) < PIO_LINE_STABLE_US) {
             return;
         }
+        /* Quiet CYW43 BT *before* tuh_init. BR/LE inquiry during DS4/XBO enumeration starves PIO SOF
+         * on Pico W / 2 W (#47). Keep quiet for the whole host-up window, not only after mount —
+         * the old !wired_mounted branch re-enabled scans mid-enumeration and broke first-party DS4. */
+        if (!s_bt_new_conn_off_for_usb) {
+            bluepad32::wired_usb_takeover_disconnect_bt();
+            s_bt_new_conn_off_for_usb = true;
+        }
         // main() already called flash_safe_execute_core_init() on Core0; do not call from Core1 BT timer (deadlock risk).
         hm.initialize(_gamepads);
         // PIO USB takes over D+/D−; GPIO edge IRQs on those pins must be off or IO_IRQ floods and BT stalls.
@@ -227,103 +311,51 @@ static void pico_w_pio_usb_bt_mux_tick() {
         tuh_configure(BOARD_TUH_RHPORT, TUH_CFGID_RPI_PIO_USB_CONFIGURATION, &pio_cfg);
         if (!tuh_init(BOARD_TUH_RHPORT)) {
             s_usb_line_debounce_armed = false;
+            s_bt_new_conn_off_for_usb = false;
+            bluepad32::wired_usb_release_enable_bt_pairing();
+            board_api_usbh::enable_host_line_irq_monitoring();
             return;
         }
         s_pio_usb_tuh_inited = true;
+        PioHostFrame::activate();
         pico_w_usb_sof_timer_start();
     }
 
-    if (!s_pico_w_usb_sof_hw_timer) {
-        pio_usb_host_frame();
-    }
+    PioHostFrame::foreground();
 
     // Host drivers (e.g. Xbox360W chatpad) queue Core1 delayed tasks; safe to drain from Core0 (spinlocks).
     TaskQueue::Core1::process_tasks();
 
-    tuh_task();
+    {
+        PioHostFrame::HostTaskScope scope;
+        tuh_task();
+    }
 
     {
         const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
         if ((now_ms - s_last_usb_feedback_wall_ms) >= USB_FEEDBACK_INTERVAL_MS) {
             s_last_usb_feedback_wall_ms = now_ms;
+            PioHostFrame::HostTaskScope scope;
             hm.send_feedback();
         }
     }
 
-    if (wired_mounted) {
-        if (!s_bt_new_conn_off_for_usb) {
-            bluepad32::wired_usb_takeover_disconnect_bt();
-            s_bt_new_conn_off_for_usb = true;
-        }
-    } else {
-        if (s_bt_new_conn_off_for_usb) {
-            bluepad32::wired_usb_release_enable_bt_pairing();
-            s_bt_new_conn_off_for_usb = false;
-        }
+    /* A live configured controller retains wired ownership. An initialized
+     * but empty host does not suppress Bluetooth discovery. */
+    if (s_pio_usb_tuh_inited && !s_bt_new_conn_off_for_usb &&
+        (hm.any_mounted() || pico_w_tuh_any_device_configured())) {
+        bluepad32::wired_usb_takeover_disconnect_bt();
+        s_bt_new_conn_off_for_usb = true;
     }
 }
 
 void pico_w::poll_usb_host_mux_from_core0() {
-    static absolute_time_t next_usb_mux;
-    static bool usb_mux_time_inited = false;
-    if (!usb_mux_time_inited) {
-        next_usb_mux = get_absolute_time();
-        usb_mux_time_inited = true;
-    }
-    absolute_time_t now = get_absolute_time();
-
-    if (!s_pio_usb_tuh_inited) {
-        if (absolute_time_diff_us(next_usb_mux, now) < 0) {
-            return;
-        }
-        next_usb_mux = delayed_by_us(next_usb_mux, 1000);
-        pico_w_pio_usb_bt_mux_tick();
-        return;
-    }
-
-    if (s_pico_w_usb_sof_hw_timer) {
-        /* SOF is 1 kHz from repeating_timer; run TinyUSB + mux every visit (no 1 ms gate). */
-        pico_w_pio_usb_bt_mux_tick();
-        return;
-    }
-
-    if (absolute_time_diff_us(next_usb_mux, now) < 0) {
-        return;
-    }
-    // Fallback if hardware SOF timer failed: manual frames + catch-up (Wii Core1–style burst).
-    constexpr int k_max_catchup_frames = 500;
-    for (int n = 0; n < k_max_catchup_frames && absolute_time_diff_us(next_usb_mux, now) >= 0; ++n) {
-        next_usb_mux = delayed_by_us(next_usb_mux, 1000);
-        pico_w_pio_usb_bt_mux_tick();
-        now = get_absolute_time();
-    }
+    // Foreground fallback is rate-limited by PioHostFrame::foreground().
+    // Never catch up hundreds of historical frames at the expense of tud_task.
+    pico_w_pio_usb_bt_mux_tick();
 }
+
 #endif // CONFIG_EN_USB_HOST
-
-#if defined(CONFIG_EN_USB_HOST)
-namespace board_api_usbh {
-
-/**
- * Strong override of the weak empty stub in board_api_usbh.cpp.
- * Mode switch (store_driver_type → disconnect_all → NVS write → reboot) must
- * stop the 1 kHz SOF timer and halt Core1 (BTstack) before flash erase/program.
- */
-void stop_pio_usb_host() {
-    OGXM_LOG("PicoW: stop_pio_usb_host (SOF stop + Core1 reset + tuh_deinit)\n");
-    pico_w_usb_sof_timer_stop();
-    multicore_reset_core1();
-    sleep_ms(50);
-    if (s_pio_usb_tuh_inited) {
-        (void)tuh_deinit(BOARD_TUH_RHPORT);
-        s_pio_usb_tuh_inited = false;
-    }
-    s_usb_line_debounce_armed = false;
-    s_usb_unplug_debounce_armed = false;
-    enable_host_line_irq_monitoring();
-}
-
-} // namespace board_api_usbh
-#endif
 
 #if !defined(CONFIG_OGXM_USB_DEVICE_ONLY)
 static DeviceDriver* s_gpio_device_driver = nullptr;
@@ -376,6 +408,7 @@ void core1_task_wii_usb_host() {
     OGXM_LOG("WII Core1: tuh_configure done\n");
     tuh_init(BOARD_TUH_RHPORT);
     OGXM_LOG("WII Core1: tuh_init done\n");
+    PioHostFrame::activate();
 
     uint32_t tid_feedback = TaskQueue::Core1::get_new_task_id();
     TaskQueue::Core1::queue_delayed_task(tid_feedback, FEEDBACK_DELAY_MS, true,
@@ -389,14 +422,8 @@ void core1_task_wii_usb_host() {
     uint32_t gp_check_ticks = 0;
 #endif
 
-    absolute_time_t next_pio_host_frame = get_absolute_time();
     while (true) {
-        absolute_time_t now = get_absolute_time();
-        while (absolute_time_diff_us(next_pio_host_frame, now) >= 0) {
-            pio_usb_host_frame();
-            next_pio_host_frame = delayed_by_us(next_pio_host_frame, 1000);
-            now = get_absolute_time();
-        }
+        PioHostFrame::foreground();
         TaskQueue::Core1::process_tasks();
         tuh_task();
         Wii::gamepad_to_wiimote_report(_gamepads[0], &s_wiimote_report);
@@ -643,22 +670,32 @@ void pico_w::run() {
             OGXM_LOG("PicoW run: Wii main loop tick\n");
         }
         loop_count++;
-        /* Run USB host mux after all heavy work (device_driver->process, etc.) so pio_usb_host_frame
-         * catch-up covers the whole iteration; otherwise SOFs can lag for tens of ms and wired input dies. */
+        /* Run the host after servicing the console. The SOF timer owns PIO;
+         * foreground fallback is paced, never replayed in a burst. */
 #if defined(CONFIG_EN_USB_HOST)
         if (!wii_mode) {
             pico_w::poll_usb_host_mux_from_core0();
         }
 #endif
-        /* With hardware SOF timer, Core0 can sleep briefly; wired USB still needs tuh_task often.
-         * sleep_ms(1) alone starved TinyUSB vs Wii Core1's tight loop. */
+        /* Main-loop yield (#54 / wired host):
+         * - sleep_ms(1) while tud_mounted() starves OG Xbox Duke USB → MC3 / Half-Life slowdown.
+         * - While USB device configured: never sleep_ms(1). BT pad connected → sleep_us(250) so
+         *   Core1/CYW43 still run; unpaired → tight_loop_contents().
+         * - Wired PIO host pad mounted: short sleep_us so tuh_task keeps up under BT load.
+         * - USB not configured: sleep_ms(1) OK (pairing / idle). */
         if (!ps2_poll_mode) {
 #if defined(CONFIG_EN_USB_HOST)
             if (!wii_mode && s_pio_usb_tuh_inited && HostManager::get_instance().any_mounted()) {
                 sleep_us(400);
             } else
 #endif
-            {
+            if (!wii_mode && tud_mounted()) {
+                if (bluepad32::any_connected()) {
+                    sleep_us(250);
+                } else {
+                    tight_loop_contents();
+                }
+            } else {
                 sleep_ms(1);
             }
         }

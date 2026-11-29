@@ -18,6 +18,8 @@ void XboxOGDevice::initialize()
 
     std::memset(&in_report_, 0, sizeof(XboxOG::GP::InReport));
     in_report_.report_len = sizeof(XboxOG::GP::InReport);
+    in_report_pending_ = false;
+    pending_source_ = nullptr;
 #if defined(CONFIG_OGXM_DEBUG)
     OGXM_LOG("XboxOG: init done\n");
 #endif
@@ -34,7 +36,17 @@ void XboxOGDevice::process(const uint8_t idx, Gamepad& gamepad)
     static uint32_t s_ready_false_count = 0;  // had new_pad_in but send_report_ready(0) was false
     s_process_ticks++;
 #endif
-    if (gamepad.new_pad_in())
+    // A mode handoff may select a different Gamepad object. Never retry a
+    // failed submission from the previous input source into the new mode.
+    if(pending_source_ != &gamepad) {
+        pending_source_ = &gamepad;
+        in_report_pending_ = false;
+    }
+    // Do not pop a state until the console endpoint can accept it. If
+    // submission fails after the readiness check, retry the exact report.
+    if (tud_suspended() && (in_report_pending_ || gamepad.new_pad_in()))
+        tud_remote_wakeup();
+    if (!in_report_pending_ && gamepad.new_pad_in() && tud_xid::send_report_ready(0))
     {
 #if defined(CONFIG_OGXM_DEBUG)
         s_new_pad_in_count++;
@@ -54,16 +66,16 @@ void XboxOGDevice::process(const uint8_t idx, Gamepad& gamepad)
             guide_pressed && (start_pressed || view_pressed);
         if (shutdown_combo)
         {
-            gp_in.trigger_l = gamepad.scale_trigger_l(0xFF);
-            gp_in.trigger_r = gamepad.scale_trigger_r(0xFF);
+            gp_in.trigger_l = gamepad.scale_trigger_l(uint8_t{0xFF});
+            gp_in.trigger_r = gamepad.scale_trigger_r(uint8_t{0xFF});
             gp_in.buttons |= Gamepad::BUTTON_BACK;
             gp_in.buttons |= Gamepad::BUTTON_LB;  // White
             gp_in.buttons &= ~Gamepad::BUTTON_START;  // chord must not include Start
         }
         else if (guide_pressed)
         {
-            gp_in.trigger_l = gamepad.scale_trigger_l(0xFF);
-            gp_in.trigger_r = gamepad.scale_trigger_r(0xFF);
+            gp_in.trigger_l = gamepad.scale_trigger_l(uint8_t{0xFF});
+            gp_in.trigger_r = gamepad.scale_trigger_r(uint8_t{0xFF});
             gp_in.buttons |= Gamepad::BUTTON_START;
             gp_in.buttons |= Gamepad::BUTTON_BACK;
         }
@@ -130,28 +142,18 @@ void XboxOGDevice::process(const uint8_t idx, Gamepad& gamepad)
         in_report_.joystick_rx = gp_in.joystick_rx;
         in_report_.joystick_ry = Range::invert(gp_in.joystick_ry);
 
-        if (tud_suspended())
-        {
+        in_report_pending_ = true;
+    }
+    if (in_report_pending_ && tud_xid::send_report_ready(0)) {
+        if (tud_xid::send_report(0,reinterpret_cast<uint8_t*>(&in_report_),sizeof(XboxOG::GP::InReport))) {
+            in_report_pending_ = false;
 #if defined(CONFIG_OGXM_DEBUG)
-            OGXM_LOG("XboxOG: tud_remote_wakeup\n");
+            ++s_send_count;
 #endif
-            tud_remote_wakeup();
         }
-        bool ready = tud_xid::send_report_ready(0);
 #if defined(CONFIG_OGXM_DEBUG)
-        if (ready)
-            s_send_count++;
-        else
-        {
-            s_ready_false_count++;
-            if (s_ready_false_count <= 3 || s_ready_false_count % 2000 == 0)
-                OGXM_LOG("XboxOG: new_pad_in but send_report_ready=false (count=" + std::to_string(s_ready_false_count) + ")\n");
-        }
+        else ++s_ready_false_count;
 #endif
-        if (ready)
-        {
-            tud_xid::send_report(0, reinterpret_cast<uint8_t*>(&in_report_), sizeof(XboxOG::GP::InReport));
-        }
     }
 
 #if defined(CONFIG_OGXM_DEBUG)

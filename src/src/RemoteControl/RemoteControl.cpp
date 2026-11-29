@@ -66,21 +66,18 @@ constexpr bool PHYSICAL_SUPPORTED = false;
 #endif
 // USB and Bluetooth are physical input sources on the same controller runtime.
 constexpr Mode BOOT_MODE = PHYSICAL_SUPPORTED ? Mode::Physical : Mode::Wifi;
-std::atomic<Mode> requested_mode{BOOT_MODE}, applied_mode{BOOT_MODE}, radio_mode{BOOT_MODE};
-// One generation per explicit HTTP handoff. The radio and Core0 must both
-// acknowledge THAT request; an old acknowledgement cannot complete a retry.
-std::atomic<uint32_t> mode_request_generation{0};
-std::atomic<uint32_t> mode_radio_generation{0};
-std::atomic<uint32_t> mode_core_generation{0};
-std::atomic<uint32_t> mode_requested_at{0};
-std::atomic<uint32_t> core_heartbeat_at{0};
-uint32_t core_target_generation{}; // Core0 only
-uint32_t core_heartbeat_published{}; // Core0 only
-constexpr uint32_t MODE_STALLED_MS = 5000;
+// Low two bits are the mode; upper bits are a request generation. A single
+// word prevents an A -> B -> A sequence between ticks from losing a handoff.
+constexpr uint32_t mode_word(Mode mode) { return static_cast<uint32_t>(mode); }
+constexpr Mode mode_from_word(uint32_t word) { return static_cast<Mode>(word & 3u); }
+std::atomic<uint32_t> requested_word{mode_word(BOOT_MODE)}, applied_word{mode_word(BOOT_MODE)};
+std::atomic<Mode> radio_mode{BOOT_MODE};
+Mode requested_mode() { return mode_from_word(requested_word.load(std::memory_order_acquire)); }
+Mode applied_mode() { return mode_from_word(applied_word.load(std::memory_order_acquire)); }
 std::atomic<bool> bluetooth_connected{false};
 std::atomic<uint32_t> bluetooth_generation{0};
-Mode core_mode_target = BOOT_MODE;
-bool mode_handoff{};
+uint32_t core_mode_target = mode_word(BOOT_MODE);
+bool mode_handoff{}, mode_cleanup_pending{};
 uint32_t mode_handoff_started{};
 
 const char* mode_name(Mode mode) {
@@ -165,6 +162,7 @@ std::atomic<bool> commit_requested{false};
 std::atomic<bool> cancel_requested{false};
 std::atomic<bool> maintenance{false};
 std::atomic<bool> clear_owner_requested{false};
+std::atomic<bool> clear_capture_requested{false};
 std::atomic<uint32_t> pending_release_token{0};
 
 // Radio service consumes requests outside transport callbacks. The caller
@@ -212,41 +210,28 @@ bool profile_dirty() {
 void bump_revision() { if (!++shared.revision) ++shared.revision; }
 
 bool mode_pending() {
-    const Mode requested = requested_mode.load(std::memory_order_acquire);
-    const uint32_t generation = mode_request_generation.load(std::memory_order_acquire);
-    return requested != applied_mode.load(std::memory_order_acquire) ||
-           requested != radio_mode.load(std::memory_order_acquire) ||
-           mode_radio_generation.load(std::memory_order_acquire) != generation ||
-           mode_core_generation.load(std::memory_order_acquire) != generation;
+    return requested_word.load(std::memory_order_acquire) !=
+           applied_word.load(std::memory_order_acquire);
 }
 
-void write_mode(JsonWriter& writer, uint32_t now) {
-    const Mode requested = requested_mode.load(std::memory_order_acquire);
-    const uint32_t generation = mode_request_generation.load(std::memory_order_acquire);
-    const bool pending = mode_pending();
-    const uint32_t elapsed = pending ? uint32_t(now - mode_requested_at.load(std::memory_order_acquire)) : 0;
-    const bool radio_ready = requested == radio_mode.load(std::memory_order_acquire) &&
-        mode_radio_generation.load(std::memory_order_acquire) == generation;
-    const bool core_ready = requested == applied_mode.load(std::memory_order_acquire) &&
-        mode_core_generation.load(std::memory_order_acquire) == generation;
-    const uint32_t last_core = core_heartbeat_at.load(std::memory_order_acquire);
+void write_mode(JsonWriter& writer) {
+    const uint32_t wanted = requested_word.load(std::memory_order_acquire);
+    const uint32_t applied = applied_word.load(std::memory_order_acquire);
+    const Mode requested = mode_from_word(wanted);
+    const bool pending = wanted != applied;
+    const bool maintenance_active = maintenance.load(std::memory_order_acquire);
     writer.append("\"mode\":\"%s\",\"requested_mode\":\"%s\",\"mode_pending\":%s,"
+                  "\"mode_generation\":%lu,\"radio_pending\":%s,\"mode_maintenance\":%s,"
                   "\"physical_supported\":%s,\"bluetooth_supported\":%s,\"bluetooth_connected\":%s,\"bluetooth_allowed\":%s,"
                   "\"usb_suppressed\":%s",
-                  mode_name(applied_mode.load(std::memory_order_acquire)), mode_name(requested),
-                  pending ? "true" : "false", PHYSICAL_SUPPORTED ? "true" : "false",
+                  mode_name(mode_from_word(applied)), mode_name(requested),
+                  pending ? "true" : "false", static_cast<unsigned long>(wanted >> 2),
+                  radio_mode.load(std::memory_order_acquire) != requested ? "true" : "false",
+                  maintenance_active ? "true" : "false", PHYSICAL_SUPPORTED ? "true" : "false",
                   BLUETOOTH_SUPPORTED ? "true" : "false",
                   bluetooth_connected.load(std::memory_order_acquire) ? "true" : "false",
                   BLUETOOTH_SUPPORTED && requested != Mode::Wifi ? "true" : "false",
-                  requested == Mode::Configure || pending || profile_apply_pending() || maintenance.load() ? "true" : "false");
-    // Read-only diagnostics: show whether the RADIO or USB/CORE0 side failed
-    // to acknowledge. Never forcibly fall back to physical input on timeout.
-    writer.append(",\"mode_generation\":%lu,\"mode_pending_age_ms\":%lu,"
-                  "\"mode_stalled\":%s,\"mode_phase\":\"%s\",\"mode_core_tick_age_ms\":%lu",
-                  static_cast<unsigned long>(generation), static_cast<unsigned long>(elapsed),
-                  pending && elapsed >= MODE_STALLED_MS ? "true" : "false",
-                  !pending ? "ready" : !radio_ready ? "radio" : !core_ready ? "core" : "settling",
-                  static_cast<unsigned long>(uint32_t(now - last_core)));
+                  requested == Mode::Configure || pending || profile_apply_pending() || maintenance_active ? "true" : "false");
 }
 
 
@@ -295,10 +280,10 @@ HttpResult finish(JsonWriter& writer, char* output, size_t capacity,
     return {status, writer.length(), save};
 }
 
-HttpResult get_mode(char* output, size_t capacity, uint32_t now, uint16_t status = 200) {
+HttpResult get_mode(char* output, size_t capacity, uint16_t status = 200) {
     JsonWriter writer(output, capacity);
     writer.append("{\"ok\":true,");
-    write_mode(writer, now);
+    write_mode(writer);
     writer.append("}");
     return finish(writer, output, capacity, status);
 }
@@ -340,7 +325,7 @@ HttpResult get_calibration(char* output, size_t capacity, uint32_t now, bool loc
     writer.append("{\"ok\":true,\"supported\":%s,\"mode\":\"%s\",\"profile_id\":%u,"
                   "\"revision\":%lu,\"applied_revision\":%lu,\"dirty\":%s,\"phase\":\"%s\","
                   "\"samples\":%lu,\"connected\":%s,\"fresh\":%s,\"sample_age_ms\":%lu,\"raw\":",
-                  BLUETOOTH_SUPPORTED ? "true" : "false", mode_name(applied_mode.load()), id,
+                  BLUETOOTH_SUPPORTED ? "true" : "false", mode_name(applied_mode()), id,
                   static_cast<unsigned long>(revision), static_cast<unsigned long>(applied), dirty ? "true" : "false",
                   capture.phase == CapturePhase::Center ? "center" : capture.phase == CapturePhase::Range ? "range" : "idle",
                   static_cast<unsigned long>(capture.samples), connected ? "true" : "false",
@@ -371,7 +356,7 @@ HttpResult calibration_request(const Json& json, char* output, size_t capacity, 
     const char* error = nullptr;
     // Live calibration must not drop controller output. Wi-Fi ownership still
     // excludes Bluetooth input; saving continues to require Configuration mode.
-    if (requested_mode.load() == Mode::Wifi || mode_pending()) error = "physical_mode_required";
+    if (requested_mode() == Mode::Wifi || mode_pending()) error = "physical_mode_required";
     else if (shared.save_pending) error = "save_pending_restart";
     else if (!cancel_capture && !reset && (!bluetooth_connected.load() || !shared.bluetooth.have_sample ||
              shared.bluetooth.generation != bluetooth_generation.load() ||
@@ -568,7 +553,7 @@ HttpResult get_status(char* output, size_t capacity, uint32_t now) {
                   static_cast<unsigned long>(expired), static_cast<unsigned long>(rejected),
                   static_cast<unsigned long>(dropped), static_cast<unsigned long>(snapshot.applied_seq),
                   snapshot.has_applied_seq ? "true" : "false");
-    write_mode(writer, now);
+    write_mode(writer);
     writer.append("},\"output_source\":\"%s\",\"processed\":",
                   snapshot.source == Source::Remote ? "remote" : snapshot.source == Source::Neutral ? "neutral" : "local");
     write_pad(writer, snapshot.processed);
@@ -637,19 +622,13 @@ void begin(Gamepad& local, DeviceDriverType driver) {
     owner_selected = false;
     owner_observed_at = owner_observed_remaining = 0;
     maintenance.store(false);
-    requested_mode.store(BOOT_MODE);
-    applied_mode.store(BOOT_MODE);
+    requested_word.store(mode_word(BOOT_MODE));
+    applied_word.store(mode_word(BOOT_MODE));
     radio_mode.store(BOOT_MODE);
-    mode_request_generation.store(0, std::memory_order_release);
-    mode_radio_generation.store(0, std::memory_order_release);
-    mode_core_generation.store(0, std::memory_order_release);
-    mode_requested_at.store(0, std::memory_order_release);
-    core_heartbeat_at.store(0, std::memory_order_release);
-    core_target_generation = core_heartbeat_published = 0;
     bluetooth_connected.store(false);
     bluetooth_generation.store(0);
-    core_mode_target = BOOT_MODE;
-    mode_handoff = false;
+    core_mode_target = mode_word(BOOT_MODE);
+    mode_handoff = mode_cleanup_pending = false;
     network_waiting.store(false);
     for (auto& cmd : core_requests) {
         cmd.abandoned.store(false, std::memory_order_relaxed);
@@ -658,6 +637,7 @@ void begin(Gamepad& local, DeviceDriverType driver) {
     core_request_rr = 0;
     network_owner_until.store(0);
     clear_owner_requested.store(false);
+    clear_capture_requested.store(false);
     pending_release_token.store(0);
     apply_stage.store(Idle, std::memory_order_release);
     commit_requested.store(false);
@@ -670,17 +650,12 @@ bool profile_apply_pending() {
 }
 
 void apply_profile_on_radio_core() {
-    const uint32_t generation = mode_request_generation.load(std::memory_order_acquire);
-    const Mode wanted = requested_mode.load(std::memory_order_acquire);
-    if (wanted != radio_mode.load(std::memory_order_relaxed) ||
-        generation != mode_radio_generation.load(std::memory_order_relaxed)) {
+    const Mode wanted = requested_mode();
+    if (wanted != radio_mode.load(std::memory_order_relaxed)) {
 #if defined(CONFIG_EN_BLUETOOTH)
-        // Revisit an explicitly retried handoff even if the target mode did
-        // not change. Bluepad32 keeps its own idempotent radio-state guard.
         bluepad32::set_remote_wifi_mode(wanted == Mode::Wifi);
 #endif
         radio_mode.store(wanted, std::memory_order_release);
-        mode_radio_generation.store(generation, std::memory_order_release);
     }
     unsigned expected = Ready;
     if (!apply_stage.compare_exchange_strong(expected, Applying, std::memory_order_acq_rel)) return;
@@ -729,12 +704,6 @@ void service_network_requests() {
 
 void tick(uint32_t now_ms) {
     if (!initialized) return;
-    // Publish one low-cost heartbeat per 100ms (not on every USB iteration).
-    // A still-responsive HTTP endpoint can diagnose a missing Core0 handoff.
-    if (uint32_t(now_ms - core_heartbeat_published) >= 100u) {
-        core_heartbeat_published = now_ms;
-        core_heartbeat_at.store(now_ms, std::memory_order_release);
-    }
 
     if (apply_stage.load(std::memory_order_acquire) == RadioDone) {
         physical_pad->set_profile(profile_to_apply, output_driver);
@@ -751,12 +720,11 @@ void tick(uint32_t now_ms) {
         apply_stage.store(CoreDone, std::memory_order_release);
     }
 
-    const uint32_t mode_generation = mode_request_generation.load(std::memory_order_acquire);
-    const Mode desired_mode = requested_mode.load(std::memory_order_acquire);
-    if (desired_mode != core_mode_target || mode_generation != core_target_generation) {
-        core_mode_target = desired_mode;
-        core_target_generation = mode_generation;
-        mode_handoff = true;
+    const uint32_t desired_word = requested_word.load(std::memory_order_acquire);
+    const Mode desired_mode = mode_from_word(desired_word);
+    if (desired_word != core_mode_target) {
+        core_mode_target = desired_word;
+        mode_handoff = mode_cleanup_pending = true;
         mode_handoff_started = now_ms;
         have_remote_raw = false;
         remote_selected = owner_selected = false;
@@ -764,18 +732,6 @@ void tick(uint32_t now_ms) {
         remote_pad.reset_pad_in();
         physical_pad->set_pad_out(Gamepad::PadOut{});
         core_snapshot.has_applied_seq = false;
-    }
-    if (mode_handoff && radio_mode.load(std::memory_order_acquire) == desired_mode &&
-        mode_radio_generation.load(std::memory_order_acquire) == mode_generation &&
-        uint32_t(now_ms - mode_handoff_started) >= NEUTRAL_HANDOFF_MS) {
-        mode_handoff = false;
-        applied_mode.store(desired_mode, std::memory_order_release);
-        mode_core_generation.store(mode_generation, std::memory_order_release);
-        // Discard captured configuration/old-owner buttons. A new physical
-        // report is required after the explicit transition back to physical.
-        drain_physical_to_latest();
-        physical_pad->set_pad_in_latest(Gamepad::PadIn{});
-        latest_physical = Gamepad::PadIn{};
     }
 
     InputState inputs[Lease::QUEUE_SIZE];
@@ -791,8 +747,13 @@ void tick(uint32_t now_ms) {
         const uint32_t released = pending_release_token.exchange(0);
         if (released && shared.lease.token() == released) shared.lease.clear();
         const bool clear_owner = clear_owner_requested.exchange(false, std::memory_order_acq_rel);
-        if ((clear_owner || maintenance.load(std::memory_order_acquire)) && shared.lease.active())
+        const bool clear_capture = clear_capture_requested.exchange(false, std::memory_order_acq_rel);
+        // Clear old ownership once for every observed selection generation,
+        // even if the requested mode returned to its previous value.
+        if (clear_capture || mode_cleanup_pending) shared.capture = Capture{};
+        if ((clear_owner || mode_cleanup_pending || maintenance.load(std::memory_order_acquire)) && shared.lease.active())
             shared.lease.clear();
+        mode_cleanup_pending = false;
         active = shared.lease.input_active(now_ms);
         owner_selected = shared.lease.active();
         owner_observed_at = now_ms;
@@ -834,6 +795,18 @@ void tick(uint32_t now_ms) {
         // A network callback must never hold a controller beyond its last
         // observed lease simply by keeping the mailbox busy.
         active = false;
+    }
+    // The console source switch needs only Core0's neutral handoff and old
+    // lease cleanup. A missing pad, BT discovery, or radio acknowledgement
+    // cannot hold it pending. The radio applies its own policy separately.
+    if (mode_handoff && !mode_cleanup_pending &&
+        uint32_t(now_ms - mode_handoff_started) >= NEUTRAL_HANDOFF_MS &&
+        requested_word.load(std::memory_order_acquire) == desired_word) {
+        drain_physical_to_latest();
+        physical_pad->set_pad_in_latest(Gamepad::PadIn{});
+        latest_physical = Gamepad::PadIn{};
+        mode_handoff = false;
+        applied_word.store(desired_word, std::memory_order_release);
     }
     if (owner_selected && uint32_t(now_ms - owner_observed_at) >= owner_observed_remaining)
         owner_selected = false;
@@ -911,7 +884,7 @@ void tick(uint32_t now_ms) {
 }
 
 Gamepad& output_gamepad(Gamepad& local) {
-    return initialized && (requested_mode.load(std::memory_order_acquire) != Mode::Physical || mode_handoff ||
+    return initialized && (requested_mode() != Mode::Physical || mode_pending() || mode_handoff ||
                            profile_apply_pending() ||
                            owner_selected || remote_selected || handoff_active ||
                            maintenance.load(std::memory_order_acquire))
@@ -938,17 +911,17 @@ void note_bluetooth_connected(bool connected) {
 }
 
 bool bluetooth_input_allowed() {
-    return !initialized || requested_mode.load(std::memory_order_acquire) != Mode::Wifi;
+    return !initialized || requested_mode() != Mode::Wifi;
 }
 
 bool physical_output_enabled() {
-    return !initialized || (requested_mode.load(std::memory_order_acquire) == Mode::Physical &&
-                           applied_mode.load(std::memory_order_acquire) == Mode::Physical &&
+    return !initialized || (requested_mode() == Mode::Physical &&
+                           !mode_pending() &&
                            !profile_apply_pending() && !maintenance.load());
 }
 
 bool configuration_allowed() {
-    return !PHYSICAL_SUPPORTED || (requested_mode.load(std::memory_order_acquire) == Mode::Configure && !mode_pending());
+    return !PHYSICAL_SUPPORTED || (requested_mode() == Mode::Configure && !mode_pending());
 }
 
 void on_bluetooth_input(const ControllerSample& sample, uint32_t now_ms) {
@@ -957,7 +930,7 @@ void on_bluetooth_input(const ControllerSample& sample, uint32_t now_ms) {
     shared.bluetooth = {sample, now_ms, generation, true};
     auto& capture = shared.capture;
     if (capture.phase != CapturePhase::Idle && capture.generation != generation) capture = Capture{};
-    if (requested_mode.load() != Mode::Wifi && !mode_pending() &&
+    if (requested_mode() != Mode::Wifi && !mode_pending() &&
         capture.phase != CapturePhase::Idle) {
         if (capture.phase == CapturePhase::Center && capture.samples < 256) {
             for (unsigned i = 0; i < 6; ++i) {
@@ -985,16 +958,49 @@ void on_bluetooth_input(const ControllerSample& sample, uint32_t now_ms) {
     unlock();
 }
 
+// Called directly from the HTTP dispatch on the serialized network core.
+// No deferred RPC, controller mailbox, Gamepad operation, or radio operation.
+HttpResult handle_mode_request(const char* method, const char* body, size_t body_length,
+                               char* output, size_t capacity) {
+    if (!initialized) return error_response(output, capacity, 503, "control_not_ready");
+    if (!method) return error_response(output, capacity, 400, "invalid_request");
+    if (!std::strcmp(method, "GET")) return get_mode(output, capacity);
+    if (std::strcmp(method, "POST")) return error_response(output, capacity, 405, "method_not_allowed");
+    // This command has exactly one short string field. Limit callback stack
+    // work even if an unrelated/malformed JSON request is sent to this route.
+    if (!body || !body_length || body_length > 128)
+        return error_response(output, capacity, 400, "invalid_json_object");
+    Json json;
+    if (!json.parse(body, body_length) || json.at(0).type != Json::Type::Object)
+        return error_response(output, capacity, 400, "invalid_json_object");
+    const int field = json.find(0, "mode");
+    Mode wanted;
+    if (json.equals(field, "wifi")) wanted = Mode::Wifi;
+    else if (json.equals(field, "physical")) wanted = Mode::Physical;
+    else if (json.equals(field, "configure")) wanted = Mode::Configure;
+    else return error_response(output, capacity, 400, "invalid_control_mode");
+    if (!PHYSICAL_SUPPORTED && wanted != Mode::Wifi)
+        return error_response(output, capacity, 409, "physical_not_supported");
+    // Only the radio/network core writes this word after begin(). Mode
+    // requests remain accepted even during maintenance; maintenance still
+    // overrides actual output, and an intentional reboot resets the mode.
+    const uint32_t old = requested_word.load(std::memory_order_relaxed);
+    if (mode_from_word(old) != wanted)
+        requested_word.store(((old + 4u) & ~3u) | mode_word(wanted), std::memory_order_release);
+    return get_mode(output, capacity, mode_pending() ? 202 : 200);
+}
+
 HttpResult handle_request(const char* method, const char* path,
                           const char* body, size_t body_length,
                           char* output, size_t capacity, uint32_t now) {
     if (!initialized) return error_response(output, capacity, 503, "control_not_ready");
     if (!method || !path) return error_response(output, capacity, 400, "invalid_request");
+    if (!std::strcmp(path, "/api/control/mode"))
+        return handle_mode_request(method, body, body_length, output, capacity);
     if (!std::strcmp(method, "GET")) {
         if (!std::strcmp(path, "/api/status")) return get_status(output, capacity, now);
         if (!std::strcmp(path, "/api/profile")) return get_profile(output, capacity);
         if (!std::strcmp(path, "/api/profiles")) return get_profiles(output, capacity);
-        if (!std::strcmp(path, "/api/control/mode")) return get_mode(output, capacity, now);
         if (!std::strcmp(path, "/api/calibration")) return get_calibration(output, capacity, now);
         return error_response(output, capacity, 404, "not_found");
     }
@@ -1007,42 +1013,17 @@ HttpResult handle_request(const char* method, const char* path,
     if (maintenance.load(std::memory_order_acquire) &&
         (!std::strcmp(path, "/api/control/input") || !std::strcmp(path, "/api/control/acquire") ||
          !std::strcmp(path, "/api/control/heartbeat") ||
-         !std::strcmp(path, "/api/control/mode") || !std::strcmp(path, "/api/calibration") ||
+         !std::strcmp(path, "/api/calibration") ||
          !std::strncmp(path, "/api/profile", 12)))
         return error_response(output, capacity, 423, "maintenance_active");
 
-    if (!std::strcmp(path, "/api/control/mode")) {
-        const int field = json.find(0, "mode");
-        Mode wanted;
-        if (json.equals(field, "wifi")) wanted = Mode::Wifi;
-        else if (json.equals(field, "physical")) wanted = Mode::Physical;
-        else if (json.equals(field, "configure")) wanted = Mode::Configure;
-        else return error_response(output, capacity, 400, "invalid_control_mode");
-        if (!PHYSICAL_SUPPORTED && wanted != Mode::Wifi)
-            return error_response(output, capacity, 409, "physical_not_supported");
-        if (!try_lock_network()) return error_response(output, capacity, 503, "service_busy");
-        if (shared.save_pending) { unlock(); return error_response(output, capacity, 409, "save_pending_restart"); }
-        // An explicit POST of the same mode while pending is a real retry,
-        // unlike a GET/status poll. Re-arm BOTH acknowledgements without
-        // switching to a different input source or rebooting the adapter.
-        if (wanted != requested_mode.load(std::memory_order_relaxed) || mode_pending()) {
-            shared.lease.clear();
-            publish_owner(now);
-            shared.capture = Capture{};
-            requested_mode.store(wanted, std::memory_order_release);
-            mode_requested_at.store(now, std::memory_order_release);
-            mode_request_generation.fetch_add(1, std::memory_order_acq_rel);
-        }
-        unlock();
-        return get_mode(output, capacity, now, mode_pending() ? 202 : 200);
-    }
     if (!std::strcmp(path, "/api/calibration")) return calibration_request(json, output, capacity, now);
     if ((!std::strcmp(path, "/api/control/input") || !std::strcmp(path, "/api/control/acquire") ||
          !std::strcmp(path, "/api/control/heartbeat")) &&
-        (requested_mode.load(std::memory_order_acquire) != Mode::Wifi || mode_pending()))
+        (requested_mode() != Mode::Wifi || mode_pending()))
         return error_response(output, capacity, 409, "wifi_mode_required");
     if (PHYSICAL_SUPPORTED && !std::strncmp(path, "/api/profile", 12) &&
-        (requested_mode.load(std::memory_order_acquire) != Mode::Configure || mode_pending()))
+        (requested_mode() != Mode::Configure || mode_pending()))
         return error_response(output, capacity, 409, "configuration_mode_required");
 
     if (!std::strcmp(path, "/api/control/input")) return input_request(json, output, capacity, now);
@@ -1286,7 +1267,8 @@ bool input_fresh() { return initialized && remote_selected && !maintenance_activ
 uint8_t applied_profile_id() { return core_applied_profile_id; }
 
 bool network_control_active(uint32_t now_ms) {
-    if (!initialized || maintenance.load(std::memory_order_acquire)) return false;
+    if (!initialized || maintenance.load(std::memory_order_acquire) ||
+        requested_mode() != Mode::Wifi || mode_pending()) return false;
     const uint32_t deadline = network_owner_until.load(std::memory_order_acquire);
     return deadline && static_cast<int32_t>(deadline - now_ms) > 0;
 }

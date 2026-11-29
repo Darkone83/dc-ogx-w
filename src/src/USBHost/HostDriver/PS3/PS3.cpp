@@ -5,7 +5,7 @@
 
 #include "Board/Config.h"
 #if defined(CONFIG_EN_USB_HOST)
-#include "pio_usb.h"
+#include "Board/PioHostFrame.h"
 #endif
 #include "pico/time.h"
 
@@ -40,7 +40,7 @@ void async_xfer_cb(tuh_xfer_s*) {
 
 #if defined(CONFIG_EN_USB_HOST)
 void service_usb_host() {
-    pio_usb_host_frame();
+    PioHostFrame::foreground();
     tuh_task();
 }
 #else

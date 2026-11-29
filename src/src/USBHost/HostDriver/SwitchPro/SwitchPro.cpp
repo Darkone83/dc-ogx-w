@@ -1,10 +1,11 @@
 #include <cstring>
 #include <array>
+#include <tuple>
 
 #include "Board/Config.h"
 #include "Board/board_api.h"
 #if defined(CONFIG_EN_USB_HOST)
-#include "pio_usb.h"
+#include "Board/PioHostFrame.h"
 #endif
 #include "USBHost/HostManager.h"
 
@@ -15,7 +16,7 @@
 #include "USBHost/HostDriver/SwitchPro/SwitchPro.h"
 namespace {
 #if defined(CONFIG_EN_USB_HOST)
-void service_usb_host() { pio_usb_host_frame(); tuh_task(); }
+void service_usb_host() { PioHostFrame::foreground(); tuh_task(); }
 #else
 void service_usb_host() { tuh_task(); }
 #endif

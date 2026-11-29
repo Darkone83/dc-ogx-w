@@ -41,28 +41,16 @@ Config network_config{};
 bool station_enabled{};
 bool station_connected{};
 bool ap_active{};
-std::uint32_t ap_cutover_due{};
 std::uint32_t ap_restore_due{};
 // Hysteresis avoids dropping/recreating the DHCP server on a brief radio blip.
-constexpr std::uint32_t AP_CUTOVER_MS = 2500;
 constexpr std::uint32_t AP_RECOVERY_MS = 8000;
 bool station_joining{};
 bool station_retry_pending{};
-bool station_loss_pending{};
-bool station_settling{};
 bool control_active{};
 char station_ip[16]{};
 const char* station_error = "";
 std::uint32_t station_due{};
-std::uint32_t station_loss_due{};
-std::uint32_t station_stable_due{};
-std::uint8_t station_retry_step{};
 std::uint32_t station_reconnects{};
-constexpr std::uint32_t STATION_LOSS_GRACE_MS = 1500;
-constexpr std::uint32_t STATION_RECONNECT_MS = 1000;
-constexpr std::uint32_t STATION_STABLE_MS = 15000;
-constexpr std::uint32_t STATION_JOIN_TIMEOUT_MS = 25000;
-constexpr std::uint32_t STATION_RETRY_MS[] = {8000, 16000, 30000, 60000};
 bool mdns_initialized{};
 bool mdns_ap{};
 bool mdns_sta{};
@@ -83,13 +71,6 @@ std::uint32_t wifi_maintenance_due{};
 
 bool due(std::uint32_t now, std::uint32_t deadline) {
     return static_cast<std::int32_t>(now - deadline) >= 0;
-}
-
-std::uint32_t station_retry_delay() {
-    const auto delay = STATION_RETRY_MS[station_retry_step];
-    if (station_retry_step + 1u < sizeof(STATION_RETRY_MS) / sizeof(STATION_RETRY_MS[0]))
-        ++station_retry_step;
-    return delay;
 }
 
 void mdns_result(netif* interface, u8_t result, s8_t) {
@@ -198,19 +179,9 @@ void poll_station(std::uint32_t now) {
         char address[16]{};
         ip4addr_ntoa_r(netif_ip4_addr(interface), address, sizeof(address));
         const bool changed = !station_connected || std::strcmp(address, station_ip);
-        if (!station_connected) {
-            station_settling = true;
-            station_stable_due = now + STATION_STABLE_MS;
-        } else if (station_settling && due(now, station_stable_due)) {
-            // One brief successful sample must not reset a failed-join loop.
-            station_settling = false;
-            station_retry_step = 0;
-        }
         station_connected = true;
-        station_loss_pending = false;
         if (changed) {
             netif_set_default(interface);
-            if (ap_active) ap_cutover_due = now + AP_CUTOVER_MS;
         }
         ap_restore_due = 0;
         station_joining = false;
@@ -222,23 +193,12 @@ void poll_station(std::uint32_t now) {
         return;
     }
     if (station_connected) {
-        // CYW43 can briefly report JOIN/NOIP while the existing association
-        // recovers. Keep the listener/address and AP policy steady during that
-        // grace period instead of treating a single sample as a new outage.
-        if (!station_loss_pending) {
-            station_loss_pending = true;
-            station_loss_due = now + STATION_LOSS_GRACE_MS;
-        }
-        if (!due(now, station_loss_due)) return;
         station_connected = false;
-        station_loss_pending = false;
         station_ip[0] = '\0';
         mdns_sta_confirmed = false;
         station_error = "station_disconnected";
-        station_due = now + (station_settling ? station_retry_delay() : STATION_RECONNECT_MS);
-        station_settling = false;
+        station_due = now + 20000;
         if (!ap_active) ap_restore_due = now + AP_RECOVERY_MS;
-        return;
     }
     if (station_joining) {
         if (link < 0 || due(now, station_due)) {
@@ -248,7 +208,7 @@ void poll_station(std::uint32_t now) {
                             link == CYW43_LINK_NOIP ? "station_dhcp_timeout" :
                             link < 0 ? "station_join_failed" : "station_join_timeout";
             cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
-            station_due = now + station_retry_delay();
+            station_due = now + 20000;
             if (!ap_active && !ap_restore_due) ap_restore_due = now + AP_RECOVERY_MS;
         } else if (link == CYW43_LINK_NOIP) station_error = "station_waiting_for_address";
         return;
@@ -271,58 +231,45 @@ void poll_station(std::uint32_t now) {
         encrypted ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_OPEN);
     station_joining = result == 0;
     station_error = station_joining ? "station_joining" : "station_join_failed";
-    station_due = now + (station_joining ? STATION_JOIN_TIMEOUT_MS : station_retry_delay());
+    station_due = now + (station_joining ? 25000 : 20000);
 }
 
-// The official Pico W has separate netifs, but both share one CYW43 radio.
-// Leave SoftAP available for provisioning; after successful DHCP, disable it
-// and deinit its AP-only DHCP/mDNS services. Restore after a sustained loss.
-// This runs in radio_tick's existing CYW43 async context, never from USB IRQ.
+// Keep the configuration SoftAP and its DHCP/HTTP endpoint available while
+// station mode is associated. Input mode changes must not make 192.168.4.1
+// disappear. A single CYW43 radio still shares airtime between AP, STA and BT;
+// do not initiate an AP teardown/restart during an active controller session.
 void poll_ap_mode(std::uint32_t now) {
     if (!station_enabled || !server_ready) return;
-    // A remote-control lease must not keep SoftAP broadcasting after STA
-    // association and DHCP have succeeded.  AP clients will need to use the
-    // station IP after cutover; the TCP listener continues on the STA netif.
-    if (station_connected && !station_loss_pending && ap_active && due(now, ap_cutover_due)) {
-        if (mdns_ap) mdns_resp_remove_netif(&cyw43_state.netif[CYW43_ITF_AP]);
-        mdns_ap = mdns_ap_confirmed = false;
-        mdns_ap_error = "";
-        if (dhcp.udp) dhcp_server_deinit(&dhcp);
-        cyw43_arch_disable_ap_mode();
-        netif_set_default(&cyw43_state.netif[CYW43_ITF_STA]);
-        ap_active = false;
-        ap_restore_due = 0;
-    } else if (!station_connected && !ap_active && ap_restore_due && due(now, ap_restore_due)) {
-        // AP recovery is lower priority than controller input / station join.
-        // Unlike cutover, it can safely wait until these operations finish.
-        if (control_active || station_joining || cyw43_wifi_scan_active(&cyw43_state))
-            return;
-        // Re-enable the AP only while station access is unavailable. Keep
-        // the HTTP listener bound to ANY so it serves both interfaces.
-        cyw43_wifi_ap_set_channel(&cyw43_state, network_config.channel);
-        cyw43_arch_enable_ap_mode(network_config.ssid, network_config.password,
-                                  CYW43_AUTH_WPA2_AES_PSK);
-        ip4_addr_t address, mask, gateway;
-        IP4_ADDR(&address, 192, 168, 4, 1);
-        IP4_ADDR(&mask, 255, 255, 255, 0);
-        IP4_ADDR(&gateway, 0, 0, 0, 0);
-        auto* interface = &cyw43_state.netif[CYW43_ITF_AP];
-        netif_set_hostname(interface, network_config.hostname);
-        netif_set_addr(interface, &address, &mask, &gateway);
+    if (ap_active) return;
+    if (!ap_restore_due || !due(now, ap_restore_due)) return;
+    if (control_active || station_joining || cyw43_wifi_scan_active(&cyw43_state)) return;
+
+    cyw43_wifi_ap_set_channel(&cyw43_state, network_config.channel);
+    cyw43_arch_enable_ap_mode(network_config.ssid, network_config.password,
+                              CYW43_AUTH_WPA2_AES_PSK);
+    ip4_addr_t address, mask, gateway;
+    IP4_ADDR(&address, 192, 168, 4, 1);
+    IP4_ADDR(&mask, 255, 255, 255, 0);
+    IP4_ADDR(&gateway, 0, 0, 0, 0);
+    auto* interface = &cyw43_state.netif[CYW43_ITF_AP];
+    netif_set_hostname(interface, network_config.hostname);
+    netif_set_addr(interface, &address, &mask, &gateway);
+    // A connected STA remains the default route; the HTTP listener is bound
+    // to ANY so either interface can serve the configuration page.
+    if (!station_connected)
         netif_set_default(interface);
-        dhcp_server_init(&dhcp, interface, &address, &mask);
-        mdns_ap = add_mdns(interface);
-        ap_active = dhcp.udp != nullptr;
-        if (!ap_active) {
-            last_error = "ap_dhcp_restore_failed";
-            if (mdns_ap) mdns_resp_remove_netif(interface);
-            mdns_ap = mdns_ap_confirmed = false;
-            cyw43_arch_disable_ap_mode();
-            ap_restore_due = now + 30000;
-        } else {
-            last_error = "";
-            ap_restore_due = 0;
-        }
+    dhcp_server_init(&dhcp, interface, &address, &mask);
+    mdns_ap = add_mdns(interface);
+    ap_active = dhcp.udp != nullptr;
+    if (!ap_active) {
+        last_error = "ap_dhcp_restore_failed";
+        if (mdns_ap) mdns_resp_remove_netif(interface);
+        mdns_ap = mdns_ap_confirmed = false;
+        cyw43_arch_disable_ap_mode();
+        ap_restore_due = now + 30000;
+    } else {
+        last_error = "";
+        ap_restore_due = 0;
     }
 }
 
@@ -524,15 +471,14 @@ bool start(const Config &config, const Callbacks &sink) {
     cyw43_wifi_ap_set_channel(&cyw43_state, config.channel);
     cyw43_arch_enable_ap_mode(config.ssid, config.password, CYW43_AUTH_WPA2_AES_PSK);
     ap_active = true;
-    ap_cutover_due = ap_restore_due = 0;
-    // Keep this USB-powered adapter reachable while the UI/controllers are
-    // idle. PERFORMANCE_PM still enables PM2 power saving; NONE_PM disables
-    // Wi-Fi power saving without changing Bluetooth or the shared run loop.
-    // STA remains enabled across AP cutover and station reconnects, so the
-    // policy stays in effect for both Pico W and Pico 2 W.
-    const int wifi_pm_result = cyw43_wifi_pm(&cyw43_state, CYW43_NONE_PM);
+    ap_restore_due = 0;
+    // On the official Pico W, Wi-Fi and BT share one CYW43439 radio.
+    // PM2 is the SDK's preferred high-throughput policy. Unlike NO_PM, it
+    // permits Wi-Fi idle periods that may help BLE HID coexistence. This is a
+    // deliberate A/B change, not a guarantee of Bluetooth reliability.
+    const int wifi_pm_result = cyw43_wifi_pm(&cyw43_state, CYW43_PERFORMANCE_PM);
     if (wifi_pm_result != 0) {
-        printf("[CYW43] Disabling Wi-Fi power saving failed: %d\n", wifi_pm_result);
+        printf("[CYW43] Wi-Fi performance PM configuration failed: %d\n", wifi_pm_result);
     }
 
     ip4_addr_t address, mask, gateway;
@@ -617,7 +563,6 @@ void set_control_active(bool active) { control_active = active; }
 bool retry_connection() {
     if (!station_enabled) return false;
     if (station_connected || station_joining) return true;
-    station_retry_step = 0;
     station_retry_pending = true;
     return true;
 }

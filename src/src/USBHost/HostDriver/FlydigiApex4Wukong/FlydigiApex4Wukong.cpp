@@ -11,7 +11,7 @@
 #include "Board/ogxm_log.h"
 
 #if defined(CONFIG_EN_USB_HOST)
-#include "pio_usb.h"
+#include "Board/PioHostFrame.h"
 #endif
 
 namespace {
@@ -35,7 +35,7 @@ constexpr uint8_t kGetInfoMaxAttempts = 8;
 #if defined(CONFIG_EN_USB_HOST)
 void service_usb_host()
 {
-    pio_usb_host_frame();
+    PioHostFrame::foreground();
     tuh_task();
 }
 #else

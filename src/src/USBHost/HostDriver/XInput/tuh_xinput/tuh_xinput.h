@@ -59,6 +59,7 @@ namespace tuh_xinput
     struct Interface
     {
         bool connected{false};
+        bool nano_native{false}; // 045e:0b4e; native HID reports on vendor transport
         /** Vendor-class GIP arcade stick (Razer Atrox XBO, etc.) — xpad MAP_TRIGGERS_TO_BUTTONS layout. */
         bool gip_arcade_stick{false};
         /** GIP OUT sequence byte (Linux xpad odata_serial). */
@@ -106,6 +107,10 @@ namespace tuh_xinput
     uint8_t wireless_led_quadrant(uint8_t address, uint8_t instance);
     /** Keep all four wireless ports primed (RUMBLE_ENABLE + LED) until a pad connects. */
     void service_wireless_ports(uint8_t dev_addr);
+    /** Arm IN + GIP OUT init (call from XboxOneHost::initialize after mount). */
+    void start_xboxone(uint8_t dev_addr, uint8_t instance);
+    /** Re-arm stalled GIP IN on PIO USB (call from HostManager::send_feedback). */
+    void service_gip(uint8_t dev_addr, uint8_t instance);
 
     /**
      * Shared GIP OUT helpers for dedicated drivers (e.g. Victrix Gambit).
@@ -126,6 +131,8 @@ namespace tuh_xinput
      */
     bool arm_gip_in(uint8_t address, uint8_t instance, const char** reason_out = nullptr);
 
+    /** Host IDENTIFY request: 04 20 <host_seq> 00 (SDL / xone). Uses next GIP OUT sequence. */
+    bool send_gip_identify(uint8_t address, uint8_t instance);
 
     /**
      * If inbound options include GIP_OPT_ACK, send GIP ACK (0x01) using the *incoming*
@@ -150,7 +157,6 @@ namespace tuh_xinput
                                                  uintptr_t user_data);
     bool disable_gip_audio_interface(uint8_t daddr, uint8_t itf_num, uint8_t itf_alt,
                                      set_interface_complete_cb_t complete_cb, uintptr_t user_data);
-    void cancel_gip_control(uint8_t daddr);
 
     //Wireless only atm
     void xbox360_chatpad_init(uint8_t address, uint8_t instance); 

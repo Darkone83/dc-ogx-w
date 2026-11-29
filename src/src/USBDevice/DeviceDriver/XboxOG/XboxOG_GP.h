@@ -22,6 +22,8 @@ public:
 
 private:
     XboxOG::GP::InReport in_report_;
+    bool in_report_pending_ = false;
+    Gamepad* pending_source_ = nullptr;
     XboxOG::GP::OutReport out_report_;
 };
 

@@ -26,7 +26,7 @@ if(DC_OGX_HAS_BLUETOOTH)
         "${DC_OGX_BTSTACK_REVISION}" src/bluetooth.h)
 endif()
 dc_ogx_fetch(tinyusb https://github.com/MegaCadeDev/tinyusb.git
-    8a0c0c0643db0f8b0b7a76d85968d2c4e79411fd src/tusb.c)
+    94fd88304851fd03c51a0666f318540aae550655 src/tusb.c)
 dc_ogx_fetch(libfixmath https://github.com/PetteriAimonen/libfixmath.git
     d308e466e1a09118d03f677c52e5fbf402f6fdd0 CMakeLists.txt)
 
@@ -197,6 +197,9 @@ if(DC_OGX_HAS_BLUETOOTH)
     dc_ogx_prepare_xbox_ble_security(
         "${bluepad32_SOURCE_DIR}" "${_dc_bluepad32_secure}"
         "86d2cb86fba1a5174b0a312667320a6c8a6c2b2e")
+    # Xbox Nano BLE: patch the build-owned security-gated Bluepad32 overlay.
+    include("${CMAKE_CURRENT_LIST_DIR}/xbox_nano_support.cmake")
+    dc_ogx_prepare_xbox_nano("${_dc_bluepad32_secure}")
     # CMakeLists.txt will add_subdirectory this verified source directory.
     set(DC_OGX_BLUEPAD32_SOURCE_DIR "${_dc_bluepad32_secure}")
 endif()

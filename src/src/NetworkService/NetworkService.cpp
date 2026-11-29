@@ -768,15 +768,8 @@ size_t network_json(char *output, size_t capacity) {
 #endif
 #if defined(CONFIG_OGXM_BOARD_PI_PICOW_2023)
     constexpr const char *board = "pico_w_2023";
-#elif defined(CONFIG_OGXM_BOARD_PI_PICO2W)
-    constexpr const char *board = "pico2_w";
 #else
     constexpr const char *board = "pico_w";
-#endif
-#if defined(CONFIG_EN_USB_HOST) || defined(CONFIG_EN_BLUETOOTH)
-    constexpr const char *physical_supported = "true";
-#else
-    constexpr const char *physical_supported = "false";
 #endif
     const char *delivery = transport.delivery == Transport::Delivery::PeerAcknowledged
                                ? "peer_acknowledged"
@@ -786,7 +779,7 @@ size_t network_json(char *output, size_t capacity) {
         "{\"ready\":%s,\"ssid\":\"%s\",\"ip\":\"%s\",\"channel\":%u,"
         "\"clients\":%u,\"requests\":%lu,\"usb_configured\":%s,"
         "\"bluetooth_connected\":%s,%s\"wired_connected\":%s,\"remote_owned\":%s,\"board\":\"%s\","
-        "\"bluetooth_available\":%s,\"physical_supported\":%s,\"transport\":\"%s\",\"uart_baud\":%lu,"
+        "\"bluetooth_available\":%s,\"transport\":\"%s\",\"uart_baud\":%lu,"
         "\"input_hz\":%u,\"save_delivery\":\"%s\",\"error\":\"%s\","
         "\"ap_ip\":\"%s\",\"ap_active\":%s,\"station_configured\":%s,\"station_connected\":%s,"
         "\"station_joining\":%s,\"station_retry_pending\":%s,\"station_waiting_for\":\"%s\","
@@ -803,7 +796,7 @@ size_t network_json(char *output, size_t capacity) {
         OGXM_WIFI_CHANNEL, active_clients(),
         static_cast<unsigned long>(request_count), flags & 1 ? "true" : "false",
         flags & 2 ? "true" : "false", bt_flow, flags & 4 ? "true" : "false", flags & 8 ? "true" : "false", board,
-        transport.bluetooth_available ? "true" : "false", physical_supported, transport.name,
+        transport.bluetooth_available ? "true" : "false", transport.name,
         static_cast<unsigned long>(transport.uart_baud),
         static_cast<unsigned>(transport.recommended_input_hz), delivery, transport.error,
         transport.ap_ip, transport.ap_active ? "true" : "false",
@@ -908,6 +901,15 @@ void dispatch_http(Client &client, const WebProtocol::Request &request) {
     }
     const char *body = reinterpret_cast<const char *>(client.rx) + request.header_length;
     const bool post = !std::strcmp(request.method, "POST");
+    // A complete, same-origin mode request is a management command. Serve
+    // it here, before save/maintenance/ownership and deferred RPC gates.
+    // The handler only reads/publishes atomic mode state; no hardware calls.
+    if (!std::strcmp(request.path, "/api/control/mode")) {
+        const auto result = RemoteControl::handle_mode_request(request.method, body,
+            request.body_length, client.response, sizeof(client.response));
+        reply(client, result.status, reinterpret_cast<const uint8_t*>(client.response), result.length);
+        return;
+    }
     const bool update_route = !std::strcmp(request.path, "/api/update") ||
                               !std::strncmp(request.path, "/api/update/", 12);
     // Only one operation may own the response-before-reboot path. An updater
@@ -919,7 +921,6 @@ void dispatch_http(Client &client, const WebProtocol::Request &request) {
     if (post && !update_route && FirmwareUpdate::active() &&
         (!std::strncmp(request.path, "/api/profile", 12) ||
          !std::strcmp(request.path, "/api/calibration") ||
-         !std::strcmp(request.path, "/api/control/mode") ||
          !std::strncmp(request.path, "/api/led", 8) ||
          !std::strncmp(request.path, "/api/oled", 9) ||
          !std::strncmp(request.path, "/api/network/", 13))) {
@@ -1388,10 +1389,6 @@ bool start() {
 }
 
 void poll() {
-    // Handoff acknowledgement must not wait behind modem command processing,
-    // stale TCP retries or an HTTP client that has resumed after long idle.
-    // Runs on the serialized radio core, never a USB interrupt/callback.
-    RemoteControl::apply_profile_on_radio_core();
     refresh_transport_guard();
     Transport::poll(now_ms());
     // Parse requests and format responses on the radio core. Core0 exchanges
@@ -1420,6 +1417,10 @@ void poll() {
             pending_action.store(SaveAction::None, std::memory_order_release);
         }
     }
+    // On Pico W the BTstack timer runs in the SDK radio async context. On the
+    // ESP backend this is the Core1 loop; USB parsing belongs to Core0.
+    // This operation is bounded and never waits, allocates, or touches flash.
+    RemoteControl::apply_profile_on_radio_core();
     const auto transport = Transport::status();
     const bool station_failed = transport.station_configured && !transport.station_connected &&
         !transport.station_joining && transport.station_error[0] &&
@@ -1503,7 +1504,9 @@ static void publish_oled_input_sources([[maybe_unused]] std::uint32_t now_ms) {
     if (bt_connected) {
         const auto bt=bluepad32::hid_flow_stats(now_ms);
         bt_le=bt.bluetooth_le;
-        switch (bt.controller_type) {
+        if (bluepad32::nano_connected() || (bt.vendor_id==0x045e && bt.product_id==0x0b4f))
+            bt_kind=OledDisplay::InputKind::XboxNano;
+        else switch (bt.controller_type) {
             case CONTROLLER_TYPE_XBoxOneController: bt_kind=OledDisplay::InputKind::Xbox; break;
             case CONTROLLER_TYPE_XBox360Controller: bt_kind=OledDisplay::InputKind::Xbox360; break;
             case CONTROLLER_TYPE_PS3Controller: bt_kind=OledDisplay::InputKind::Ps3; break;
@@ -1525,7 +1528,10 @@ static void publish_oled_input_sources([[maybe_unused]] std::uint32_t now_ms) {
     const auto slot=InputSlot::get(0);
     wired_connected=slot.transport==InputTransport::USB;
     if (wired_connected) {
-        switch (slot.physical_driver) {
+        if (slot.vendor_id==0x045e && slot.product_id==0x0b4e)
+            usb_kind=OledDisplay::InputKind::XboxNano;
+        else switch (slot.physical_driver) {
+            case HostDriverType::XBOX_NANO: usb_kind=OledDisplay::InputKind::XboxNano; break;
             case HostDriverType::XBOXONE: usb_kind=OledDisplay::InputKind::Xbox; break;
             case HostDriverType::XBOX360:
             case HostDriverType::XBOX360W: usb_kind=OledDisplay::InputKind::Xbox360; break;

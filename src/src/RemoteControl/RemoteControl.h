@@ -39,6 +39,10 @@ bool physical_output_enabled();
 // General settings/updater routes use this same board-aware configuration gate.
 bool configuration_allowed();
 
+// Mode management bypasses the controller mailbox and deferred requests.
+HttpResult handle_mode_request(const char* method, const char* body, size_t body_length,
+                               char* output, size_t capacity);
+
 // Network callbacks use a bounded nonblocking mailbox; they never touch a
 // Gamepad or flash. Body length is explicit (no required terminating NUL).
 HttpResult handle_request(const char* method, const char* path,

@@ -7,7 +7,6 @@
 #include <cstring>
 #include <array>
 #include <cmath>
-#include <hardware/sync.h>
 #include <pico/mutex.h>
 
 #include "libfixmath/fix16.hpp"
@@ -178,11 +177,10 @@ public:
 
     //Get
     inline bool new_pad_in() const {
-        // A Bluetooth report can arrive after get_pad_in() drains staging but
-        // before it clears the ordinary queue flag. The staged count remains
-        // authoritative until that report is transferred to the input queue.
+        // The mailbox dirty bit also covers publication racing the consumer's
+        // clearing of new_pad_in_ after its last queued report.
         return new_pad_in_.load(std::memory_order_acquire) ||
-               bt_pad_staged_count_.load(std::memory_order_acquire) != 0;
+               (bt_pad_middle_state_.load(std::memory_order_acquire) & BT_PAD_MAILBOX_DIRTY);
     }
     inline bool new_pad_out() const { return new_pad_out_.load(); }
 
@@ -201,34 +199,30 @@ public:
     inline PadIn get_pad_in()
     {
         mutex_enter_blocking(&pad_in_mutex_);
-        // Snapshot both pending reports together. The Bluetooth producer only
-        // shares this short IRQ-safe staging lock, never pad_in_mutex_. Release
-        // it before merging the batch into the ordinary input queue.
-        PadIn staged[BT_PAD_STAGING_SLOTS];
-        unsigned staged_count = 0;
-        if (bt_pad_staged_count_.load(std::memory_order_acquire) != 0) {
-            const uint32_t staging_irq = spin_lock_blocking(bt_staging_lock_);
-            staged_count = bt_pad_staged_count_.load(std::memory_order_relaxed);
-            for (unsigned i = 0; i < staged_count; ++i) {
-                staged[i] = bt_pending_pads_[bt_pad_staged_read_];
-                bt_pad_staged_read_ = (bt_pad_staged_read_ + 1) % BT_PAD_STAGING_SLOTS;
-            }
-            bt_pad_staged_count_.store(0, std::memory_order_release);
-            spin_unlock(bt_staging_lock_, staging_irq);
-        }
-
-        for (unsigned i = 0; i < staged_count; ++i) {
-            const PadIn& p = staged[i];
-            if (pad_in_count_ < PAD_IN_QUEUE_SIZE) {
-                pad_in_queue_[pad_in_tail_] = p;
-                pad_in_tail_ = (pad_in_tail_ + 1) % PAD_IN_QUEUE_SIZE;
-                pad_in_count_++;
+        // OGX-Mini-2026 triple-buffer handoff: each core owns its private
+        // index. Exchange the middle index and dirty flag as one atomic.
+        if (bt_pad_middle_state_.load(std::memory_order_acquire) & BT_PAD_MAILBOX_DIRTY) {
+            const unsigned published = bt_pad_middle_state_.exchange(
+                bt_pad_read_index_, std::memory_order_acq_rel);
+            if (published & BT_PAD_MAILBOX_DIRTY) {
+                bt_pad_read_index_ = published & BT_PAD_MAILBOX_INDEX_MASK;
+                const PadIn& p = bt_pending_pads_[bt_pad_read_index_];
+                if (pad_in_count_ < PAD_IN_QUEUE_SIZE) {
+                    pad_in_queue_[pad_in_tail_] = p;
+                    pad_in_tail_ = (pad_in_tail_ + 1) % PAD_IN_QUEUE_SIZE;
+                    pad_in_count_++;
+                } else {
+                    pad_in_head_ = (pad_in_head_ + 1) % PAD_IN_QUEUE_SIZE;
+                    pad_in_queue_[pad_in_tail_] = p;
+                    pad_in_tail_ = (pad_in_tail_ + 1) % PAD_IN_QUEUE_SIZE;
+                }
+                new_pad_in_.store(true, std::memory_order_release);
             } else {
-                pad_in_head_ = (pad_in_head_ + 1) % PAD_IN_QUEUE_SIZE;
-                pad_in_queue_[pad_in_tail_] = p;
-                pad_in_tail_ = (pad_in_tail_ + 1) % PAD_IN_QUEUE_SIZE;
+                // Defensive: exchange also transfers ownership if clean.
+                // reset_pad_in() takes the same mutex as this reader, so
+                // normally the dirty bit cannot clear between load/exchange.
+                bt_pad_read_index_ = published & BT_PAD_MAILBOX_INDEX_MASK;
             }
-            new_pad_in_.store(true);
         }
         PadIn pad_in;
         if (pad_in_count_ > 0) {
@@ -373,21 +367,16 @@ public:
         mutex_exit(&pad_in_mutex_);
     }
 
-    /** Bluetooth (Core1): only shares the bounded staging copy, never a USB/input mutex. */
+    /** Bluetooth (Core1): never blocks on Core0 — avoids stalling the BT stack in HID callbacks. */
     inline void set_pad_in_from_bluetooth(const PadIn& pad_in)
     {
-        const uint32_t staging_irq = spin_lock_blocking(bt_staging_lock_);
-        unsigned count = bt_pad_staged_count_.load(std::memory_order_relaxed);
-        if (count == BT_PAD_STAGING_SLOTS) {
-            // Keep the newest two reports, including a short press/release.
-            bt_pad_staged_read_ = (bt_pad_staged_read_ + 1) % BT_PAD_STAGING_SLOTS;
-            --count;
-        }
-        bt_pending_pads_[bt_pad_staged_write_] = pad_in;
-        bt_pad_staged_write_ = (bt_pad_staged_write_ + 1) % BT_PAD_STAGING_SLOTS;
-        bt_pad_staged_count_.store(count + 1, std::memory_order_release);
+        // Core1 writes only its private buffer. Core0 can never read it
+        // until it is published; a newer report replaces an unread one.
+        bt_pending_pads_[bt_pad_write_index_] = pad_in;
+        const unsigned previous_middle = bt_pad_middle_state_.exchange(
+            bt_pad_write_index_ | BT_PAD_MAILBOX_DIRTY, std::memory_order_acq_rel);
+        bt_pad_write_index_ = previous_middle & BT_PAD_MAILBOX_INDEX_MASK;
         new_pad_in_.store(true, std::memory_order_release);
-        spin_unlock(bt_staging_lock_, staging_irq);
     }
 
     inline void set_pad_out(const PadOut& pad_out)
@@ -412,13 +401,9 @@ public:
     inline void reset_pad_in()
     {
         mutex_enter_blocking(&pad_in_mutex_);
-        // Match the consumer's lock order. A producer arriving after this
-        // staging reset remains pending for the next get_pad_in() call.
-        const uint32_t staging_irq = spin_lock_blocking(bt_staging_lock_);
-        bt_pad_staged_write_ = 0;
-        bt_pad_staged_read_ = 0;
-        bt_pad_staged_count_.store(0, std::memory_order_release);
-        spin_unlock(bt_staging_lock_, staging_irq);
+        // Discard an unread publication without changing either core's
+        // private index. Serialize reset with get_pad_in(), not the producer.
+        bt_pad_middle_state_.fetch_and(BT_PAD_MAILBOX_INDEX_MASK, std::memory_order_acq_rel);
         pad_in_head_ = 0;
         pad_in_tail_ = 0;
         pad_in_count_ = 0;
@@ -537,26 +522,16 @@ public:
     }
 
     static constexpr unsigned PAD_IN_QUEUE_SIZE = 8;
-    static constexpr unsigned BT_PAD_STAGING_SLOTS = 2;
+    static constexpr unsigned BT_PAD_MAILBOX_SLOTS = 3;
+    static constexpr unsigned BT_PAD_MAILBOX_DIRTY = 1u << 2;
+    static constexpr unsigned BT_PAD_MAILBOX_INDEX_MASK = BT_PAD_MAILBOX_DIRTY - 1u;
 
 private:
-    static spin_lock_t* bluetooth_staging_lock() {
-        // Gamepads are constructed before the cores start. Claim one SDK lock
-        // for their lifetime, shared across pads rather than one scarce lock
-        // per instance. Every holder only copies at most two PadIn values and
-        // updates staging indices/count; no callbacks or mutex waits occur.
-        static spin_lock_t* const lock =
-            spin_lock_instance(static_cast<unsigned>(spin_lock_claim_unused(true)));
-        return lock;
-    }
-
     ControllerCalibration bluetooth_calibration_;
-    spin_lock_t* const bt_staging_lock_ = bluetooth_staging_lock();
-    PadIn bt_pending_pads_[BT_PAD_STAGING_SLOTS]{};
-    unsigned bt_pad_staged_write_{0};
-    unsigned bt_pad_staged_read_{0};
-    // Published separately for new_pad_in(); all mutations hold the staging lock.
-    std::atomic<unsigned> bt_pad_staged_count_{0};
+    PadIn bt_pending_pads_[BT_PAD_MAILBOX_SLOTS]{};
+    unsigned bt_pad_write_index_{0};               // Core1 only
+    std::atomic<unsigned> bt_pad_middle_state_{1}; // shared index + dirty bit
+    unsigned bt_pad_read_index_{2};                // Core0 only (under pad_in_mutex_)
     mutex_t pad_in_mutex_;
     mutex_t pad_out_mutex_;
     mutex_t chatpad_in_mutex_;

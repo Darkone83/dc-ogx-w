@@ -102,6 +102,7 @@ const char* driver_name(HostDriverType t) {
         case HostDriverType::PS3: return "PS3";
         case HostDriverType::XBOX360: return "XBOX360";
         case HostDriverType::XBOX360W: return "XBOX360W";
+        case HostDriverType::XBOX_NANO: return "Xbox Nano Controller";
         case HostDriverType::XBOXONE: return "XBOXONE";
         case HostDriverType::XBOXOG: return "XBOXOG";
         case HostDriverType::DINPUT: return "DINPUT";
@@ -115,6 +116,7 @@ const char* driver_name(HostDriverType t) {
 }
 
 const char* protocol_for_ids(HostDriverType physical, uint16_t vid, uint16_t pid) {
+    if (physical == HostDriverType::XBOX_NANO) return "Xbox Nano Controller";
     if (physical == HostDriverType::VICTRIX_GAMBIT) {
         return "XBOX_GIP";
     }
@@ -230,6 +232,7 @@ void bind_usb(uint8_t slot, uint8_t usb_addr, uint8_t usb_instance,
     st.usb_addr = usb_addr;
     st.usb_instance = usb_instance;
     st.physical_driver = physical;
+    st.vendor_id=vid; st.product_id=pid;
     st.protocol = protocol;
 
 #if defined(CONFIG_OGXM_DEBUG)
