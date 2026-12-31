@@ -7,6 +7,8 @@ TaskQueue::TaskQueue(CoreNum core_num)
     alarm_num_ += 1;  // BTStack uses alarm 0; Pico W path offsets Core1 timer
 #endif
 
+    // Reserve the alarm so the SDK alarm pools on either core can't select it.
+    if (!hardware_alarm_is_claimed(alarm_num_)) hardware_alarm_claim(alarm_num_);
     hw_set_bits(&timer_hw->inte, 1u << alarm_num_);
 
     irq_set_exclusive_handler(
@@ -14,6 +16,20 @@ TaskQueue::TaskQueue(CoreNum core_num)
         (core_num == CoreNum::Core0) ? timer_irq_wrapper_c0 : timer_irq_wrapper_c1);
 
     irq_set_enabled(TIMER_IRQ(alarm_num_), true);
+}
+
+// Caller holds spinlock_delayed_, so interrupts are off on this core.
+void TaskQueue::arm_next_alarm_unsafe()
+{
+    const int64_t next = get_next_target_time_unsafe(task_queue_delayed_);
+    if (next < 0) return;
+    timer_hw->alarm[alarm_num_] = static_cast<uint32_t>(next);
+    // The alarm matches on equality. A target that has already passed (for
+    // example, after a flash write) would not fire until the 71-minute wrap.
+    if (time_us_64() >= static_cast<uint64_t>(next))
+    {
+        timer_hw->alarm[alarm_num_] = timer_hw->timerawl + 50;
+    }
 }
 
 uint32_t TaskQueue::get_new_task_id()
@@ -35,8 +51,7 @@ bool TaskQueue::queue_delayed_task(uint32_t task_id, uint32_t delay_ms, bool rep
 
     hw_set_bits(&timer_hw->inte, 1u << alarm_num_);
 
-    //Might come back to this, there is overflow potential
-    uint64_t target_time = timer_hw->timerawl + static_cast<uint64_t>(delay_ms) * 1000;
+    const uint64_t target_time = time_us_64() + static_cast<uint64_t>(delay_ms) * 1000;
 
     for (auto& task : task_queue_delayed_) 
     {
@@ -47,15 +62,7 @@ bool TaskQueue::queue_delayed_task(uint32_t task_id, uint32_t delay_ms, bool rep
             task.function = function;
             task.task_id = task_id;
 
-            auto it = std::min_element(task_queue_delayed_.begin(), task_queue_delayed_.end(), [](const DelayedTask& a, const DelayedTask& b) 
-            {
-                return a.function && (!b.function || a.target_time < b.target_time);
-            });
-
-            if (it != task_queue_delayed_.end() && it->function) 
-            {
-                timer_hw->alarm[alarm_num_] = static_cast<uint32_t>(it->target_time);
-            }
+            arm_next_alarm_unsafe();
 
             spin_unlock(spinlock_delayed_, irq_state);
             return true;
@@ -90,11 +97,7 @@ void TaskQueue::cancel_delayed_task(uint32_t task_id)
 
     hw_set_bits(&timer_hw->inte, 1u << alarm_num_);
 
-    int64_t next_target_time = get_next_target_time_unsafe(task_queue_delayed_);
-    if (next_target_time >= 0) 
-    {
-        timer_hw->alarm[alarm_num_] = static_cast<uint32_t>(next_target_time);
-    }
+    arm_next_alarm_unsafe();
     
     spin_unlock(spinlock_delayed_, irq_state);
 }
@@ -140,17 +143,8 @@ void TaskQueue::process_tasks()
 
 uint64_t TaskQueue::get_time_64_us()
 {
-    static spin_lock_t* spinlock_time_ = nullptr;
-    if (!spinlock_time_)
-    {
-        int spinlock_time_num = spin_lock_claim_unused(true);
-        spinlock_time_ = spin_lock_instance(static_cast<uint>(spinlock_time_num));
-    }
-    uint32_t irq_state = spin_lock_blocking(spinlock_time_);
-    uint32_t lo = timer_hw->timelr;
-    uint32_t hi = timer_hw->timehr;
-    spin_unlock(spinlock_time_, irq_state);
-    return ((uint64_t) hi << 32u) | lo;;
+    // The SDK reads the raw registers, which both cores can do without a lock.
+    return time_us_64();
 }
 
 void TaskQueue::timer_irq_handler()
@@ -186,11 +180,7 @@ void TaskQueue::timer_irq_handler()
         }
     }
 
-    int64_t next_target_time = get_next_target_time_unsafe(task_queue_delayed_);
-    if (next_target_time >= 0) 
-    {
-        timer_hw->alarm[alarm_num_] = static_cast<uint32_t>(next_target_time);
-    }
+    arm_next_alarm_unsafe();
 
     spin_unlock(spinlock_delayed_, irq_state);
 }
@@ -244,11 +234,7 @@ void TaskQueue::resume_delayed()
             task.target_time = std::max(task.target_time + elapsed_time, now + 10);
         }
     }
-    int64_t next_target_time = get_next_target_time_unsafe(task_queue_delayed_);
-    if (next_target_time >= 0) 
-    {
-        timer_hw->alarm[alarm_num_] = static_cast<uint32_t>(next_target_time);
-    }
+    arm_next_alarm_unsafe();
     suspended_ = false;
     spin_unlock(spinlock_delayed_, irq_state);
 }

@@ -541,7 +541,8 @@ void SwitchProHost::init_switch_host(Gamepad& gamepad, uint8_t address, uint8_t 
 
             if (tuh_hid_send_report(address, instance, 0, &out_report_, report_size))
             {
-                init_state_ = InitState::LED;
+                init_state_ = init_profile_ == InitProfile::MinimalReportMode
+                    ? InitState::FULL_REPORT : InitState::LED;
             }
             break;
         case InitState::LED:
@@ -579,7 +580,15 @@ void SwitchProHost::init_switch_host(Gamepad& gamepad, uint8_t address, uint8_t 
 
             if (tuh_hid_send_report(address, instance, 0, &out_report_, report_size))
             {
-                init_state_ = InitState::IMU;
+                if (init_profile_ == InitProfile::MinimalReportMode)
+                {
+                    init_state_ = InitState::DONE;
+                    tuh_hid_receive_report(address, instance);
+                }
+                else
+                {
+                    init_state_ = InitState::IMU;
+                }
             }
             break;
         case InitState::IMU:

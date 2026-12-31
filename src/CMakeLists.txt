@@ -35,7 +35,7 @@ if(WIN32 AND NOT pioasm_DIR)
     endif()
 endif()
 
-set(PICO_BOARD pico_w CACHE STRING "Board type")
+set(PICO_BOARD pico2_w CACHE STRING "Board type")
 set_property(CACHE PICO_BOARD PROPERTY STRINGS pico_w_2023 pico_w pico2_w)
 if(NOT PICO_BOARD STREQUAL "pico_w" AND NOT PICO_BOARD STREQUAL "pico_w_2023" AND NOT PICO_BOARD STREQUAL "pico2_w")
     message(FATAL_ERROR "Supported boards are pico_w_2023 (ESP8285), pico_w and pico2_w (official CYW43439)")
@@ -57,7 +57,7 @@ list(APPEND PICO_BOARD_HEADER_DIRS "${CMAKE_CURRENT_LIST_DIR}/boards")
 list(REMOVE_DUPLICATES PICO_BOARD_HEADER_DIRS)
 
 include(pico_sdk_import.cmake)
-project(dc-ogx-w VERSION 0.2.6 LANGUAGES C CXX ASM)
+project(dc-ogx-w VERSION 0.2.7 LANGUAGES C CXX ASM)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -83,6 +83,15 @@ if(DC_OGX_SIZE_OPTIMIZED_RELEASE AND CMAKE_BUILD_TYPE STREQUAL "Release"
         set(${_flag_name} "${_size_flags}")
     endforeach()
     message(STATUS "dc-ogx-w: size-optimized Release (-Os), 1000 KiB OTA slot unchanged")
+endif()
+
+# Bluetooth, Wi-Fi, and the PIO USB host exceed the same 1000 KiB slot at -Og.
+# Build Debug at -Os with symbols so that UART1 logging stays available.
+if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT PICO_BOARD STREQUAL "pico_w_2023" AND
+        CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    foreach(_lang C CXX)
+        string(REGEX REPLACE "-O(g|0)" "-Os" CMAKE_${_lang}_FLAGS_DEBUG "${CMAKE_${_lang}_FLAGS_DEBUG}")
+    endforeach()
 endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)

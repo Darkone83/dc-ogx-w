@@ -23,7 +23,6 @@
 */
 
 #include "USBHost/HIDParser/HIDReportDescriptorUsages.h"
-#include <iostream>
 #include <vector>
 #include <memory>
 #include <stack>

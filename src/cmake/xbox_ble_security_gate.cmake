@@ -9,7 +9,9 @@ function(dc_ogx_prepare_xbox_ble_security upstream_dir output_dir upstream_rev)
     set(_keepalive_header "${output_dir}/src/components/bluepad32/include/parser/uni_hid_parser_xboxone.h")
     set(_stamp "${output_dir}/.dc_ogx_xbox_security_stamp")
     file(SHA256 "${CMAKE_CURRENT_FUNCTION_LIST_FILE}" _patch_sha)
-    set(_desired_stamp "${upstream_rev}:${_patch_sha}")
+    # ARGN carries fingerprints of the overlays applied after this one. Editing
+    # any of them must regenerate the tree instead of patching a patched file.
+    set(_desired_stamp "${upstream_rev}:${_patch_sha}:${ARGN}")
     if(EXISTS "${_stamp}" AND EXISTS "${_patched}" AND
        EXISTS "${_keepalive_parser}" AND EXISTS "${_keepalive_header}")
         file(READ "${_stamp}" _current_stamp)

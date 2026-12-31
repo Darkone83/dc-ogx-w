@@ -3,8 +3,6 @@
 
 #include <cstdint>
 #include <string>
-#include <sstream>
-#include <iostream>
 
 namespace board_api_bt {
     void init() __attribute__((weak));

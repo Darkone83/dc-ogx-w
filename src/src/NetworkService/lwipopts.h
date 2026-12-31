@@ -29,7 +29,6 @@
 #define LWIP_NETIF_REMOVE_CALLBACK     1
 #define LWIP_NETIF_TX_SINGLE_PBUF       1
 #define MEM_ALIGNMENT                  4
-#define MEMP_NUM_TCP_PCB                4
 #define MEMP_NUM_TCP_PCB_LISTEN         1
 #define MEMP_NUM_UDP_PCB                4
 #define MEMP_NUM_SYS_TIMEOUT          20
@@ -42,6 +41,7 @@
 // TCP window and packet pool only on Pico 2 W.  The RP2040 and ESP8285 builds
 // retain the previously verified conservative memory footprint.
 #if defined(CONFIG_OGXM_BOARD_PI_PICO2W)
+#define MEMP_NUM_TCP_PCB                8
 #define MEM_SIZE                       (32 * 1024)
 #define MEMP_NUM_TCP_SEG               48
 #define PBUF_POOL_SIZE                 16
@@ -49,6 +49,7 @@
 #define TCP_SND_BUF                    (6 * TCP_MSS)
 #define TCP_SND_QUEUELEN               36
 #else
+#define MEMP_NUM_TCP_PCB                6
 #define MEM_SIZE                       (16 * 1024)
 #define MEMP_NUM_TCP_SEG               24
 #define PBUF_POOL_SIZE                  8

@@ -159,6 +159,44 @@ if(NOT SYSCLOCK_KHZ MATCHES "^[0-9]+$")
     message(FATAL_ERROR "SYSCLOCK_KHZ must be an integer clock frequency in kHz")
 endif()
 
+# The CYW43439 host bus is rated for 50 MHz. The PIO program spends two PIO
+# clocks per bit and the SDK divider defaults to 2, which assumes a stock system
+# clock: at 240/270 MHz it drives the bus at 60/67.5 MHz. Bluetooth HCI and
+# Wi-Fi share this bus. Use an integer divider so the clock has no jitter.
+set(DC_OGX_CYW43_CLOCK_DIV "" CACHE STRING "CYW43 PIO clock divider; empty selects the fastest rate within 50 MHz")
+if(DC_OGX_HAS_BLUETOOTH)
+    if(DC_OGX_CYW43_CLOCK_DIV STREQUAL "")
+        math(EXPR _cyw43_div "(${SYSCLOCK_KHZ} + 99999) / 100000")
+        if(_cyw43_div LESS 2)
+            set(_cyw43_div 2)
+        endif()
+    elseif(DC_OGX_CYW43_CLOCK_DIV MATCHES "^[1-9][0-9]*$")
+        set(_cyw43_div "${DC_OGX_CYW43_CLOCK_DIV}")
+    else()
+        message(FATAL_ERROR "DC_OGX_CYW43_CLOCK_DIV must be a positive integer")
+    endif()
+    math(EXPR _cyw43_bus_khz "${SYSCLOCK_KHZ} / (2 * ${_cyw43_div})")
+    if(_cyw43_bus_khz GREATER 50000)
+        message(WARNING "CYW43 bus runs at ${_cyw43_bus_khz} kHz, above its 50000 kHz rating")
+    endif()
+    message(STATUS "dc-ogx-w: CYW43 bus ${_cyw43_bus_khz} kHz (divider ${_cyw43_div})")
+    add_compile_definitions(CYW43_PIO_CLOCK_DIV_INT=${_cyw43_div})
+
+    # GP23/24/25/29 connect the radio on the official wireless boards.
+    if(OGXM_STATUS_LED_ENABLED AND OGXM_STATUS_LED_PIN MATCHES "^(23|24|25|29)$")
+        message(FATAL_ERROR "GP${OGXM_STATUS_LED_PIN} is wired to the CYW43439 on ${PICO_BOARD}")
+    endif()
+
+    # The Xbox security gate pairs with bonding, so the controller stores a key.
+    # Keep the matching key here too, or every reconnect needs a new pairing.
+    option(DC_OGX_XBOX_BLE_RETAIN_BOND "Keep Xbox BLE bonds across disconnects" ON)
+    if(DC_OGX_XBOX_BLE_RETAIN_BOND)
+        add_compile_definitions(DC_OGX_XBOX_BLE_RETAIN_BOND=1)
+    else()
+        add_compile_definitions(DC_OGX_XBOX_BLE_RETAIN_BOND=0)
+    endif()
+endif()
+
 string(LENGTH "${OGXM_WIFI_SSID_PREFIX}" _ssid_length)
 string(LENGTH "${OGXM_WIFI_PASSWORD}" _password_length)
 if(_ssid_length LESS 1 OR _ssid_length GREATER 27 OR NOT OGXM_WIFI_SSID_PREFIX MATCHES "^[A-Za-z0-9_-]+$")

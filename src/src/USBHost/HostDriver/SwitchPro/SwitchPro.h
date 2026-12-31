@@ -24,6 +24,11 @@ public:
 
     static bool is_switch2_usb_family(uint16_t vid, uint16_t pid);
 
+    // MinimalReportMode requests full reports without the LED and IMU commands,
+    // which Switch-compatible pads such as the GameSir Cyclone 2 can reject.
+    enum class InitProfile : uint8_t { Full, MinimalReportMode };
+    void set_init_profile(InitProfile profile) { init_profile_ = profile; }
+
     bool initializing() const { return init_state_ != InitState::DONE; }
     bool needs_service() const { return initializing() || switch2_ep_out_ != 0; }
 
@@ -40,6 +45,7 @@ protected:
     };
 
     InitState init_state_{InitState::HANDSHAKE};
+    InitProfile init_profile_{InitProfile::Full};
     uint8_t sequence_counter_{0};
 
     SwitchPro::InReport prev_in_report_{};

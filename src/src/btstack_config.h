@@ -6,7 +6,9 @@
 #define ENABLE_LE_CENTRAL
 #define ENABLE_L2CAP_LE_CREDIT_BASED_FLOW_CONTROL_MODE
 
-#ifndef OGXM_DEBUG
+// The SDK installs a log backend only with WANT_HCI_DUMP. Without it these
+// macros add about 33 KB of strings and calls that never print.
+#if defined(WANT_HCI_DUMP) && WANT_HCI_DUMP
 #define ENABLE_LOG_INFO
 #define ENABLE_LOG_ERROR
 #endif

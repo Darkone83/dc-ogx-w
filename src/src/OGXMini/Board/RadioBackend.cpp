@@ -37,9 +37,4 @@ bool bluetooth_connected() {
 #endif
 }
 
-void process_adaptive_triggers() {
-#if defined(CONFIG_EN_BLUETOOTH)
-    bluepad32::process_pending_adaptive_triggers();
-#endif
-}
 }

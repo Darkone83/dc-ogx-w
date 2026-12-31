@@ -6,5 +6,4 @@ class Gamepad;
 namespace RadioBackend {
 void run(Gamepad (&gamepads)[MAX_GAMEPADS]);
 bool bluetooth_connected();
-void process_adaptive_triggers();
 }

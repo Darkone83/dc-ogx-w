@@ -210,6 +210,9 @@ static void diag_hci_event(uint8_t type, uint16_t, uint8_t* packet, uint16_t siz
         hci_event_le_meta_get_subevent_code(packet) == HCI_SUBEVENT_LE_CONNECTION_COMPLETE) {
         const uint8_t status = hci_subevent_le_connection_complete_get_status(packet);
         const uint16_t handle = hci_subevent_le_connection_complete_get_connection_handle(packet);
+        // A phone on the BLE configuration service is not a controller.
+        if (status == ERROR_CODE_SUCCESS &&
+            hci_subevent_le_connection_complete_get_role(packet) != HCI_ROLE_MASTER) return;
         if (status == ERROR_CODE_SUCCESS) {
             // Can precede the Bluepad32 on_device_connected callback by the entire GATT setup.
             auto* device = uni_hid_device_get_instance_for_connection_handle(handle);
@@ -277,6 +280,7 @@ static void diag_sm_event(uint8_t type, uint16_t, uint8_t* packet, uint16_t size
 #if defined(CONFIG_OGXM_NETWORK)
 #include "NetworkService/NetworkService.h"
 #include "RemoteControl/RemoteControl.h"
+#include "FirmwareUpdate/FirmwareUpdate.h"
 #endif
 #include "Input/InputSlot.h"
 #include "USBHost/HostDriver/FlydigiApex4Wukong/FlydigiApex4WukongBtProbe.h"
@@ -388,7 +392,7 @@ static void bp32_disconnect_controller_and_joycon_partner(uni_hid_device_t* d) {
 static constexpr uint32_t FEEDBACK_TIME_MS = 250;
 static constexpr uint32_t LED_CHECK_TIME_MS = 500;
 /** Idle pairing health check — restarts BR/LE scan if they died during long USB suspend (e.g. 360 standby). */
-static constexpr uint32_t PAIRING_WATCHDOG_MS = 45000;
+static constexpr uint32_t PAIRING_WATCHDOG_MS = 10000;
 /** If no HID input report reaches us for this long while "connected", the BT link is zombie
  *  (L2CAP stops delivering; OG Xbox then holds last USB report). Force disconnect so user can reconnect. */
 
@@ -468,11 +472,12 @@ static void gpio_process_timer_cb(btstack_timer_source_t* ts) {
     btstack_run_loop_add_timer(ts);
 }
 
-// PS5: touchpad click toggles adaptive triggers (per-controller state)
-static bool adaptive_trigger_enabled_[MAX_GAMEPADS]{false};
-static bool prev_touchpad_clicked_[MAX_GAMEPADS]{false};
-// Defer sending adaptive trigger effect out of BT callback to avoid l2cap_send in callback (reduces input lag)
-static bool pending_adaptive_trigger_send_[MAX_GAMEPADS]{false};
+// PS5: touchpad click toggles adaptive triggers. Indexed by Bluetooth slot, which
+// can differ from the output pad because Bluepad32 has more slots than pads.
+static bool adaptive_trigger_enabled_[CONFIG_BLUEPAD32_MAX_DEVICES]{false};
+static bool prev_touchpad_clicked_[CONFIG_BLUEPAD32_MAX_DEVICES]{false};
+static bool pending_adaptive_trigger_send_[CONFIG_BLUEPAD32_MAX_DEVICES]{false};
+static btstack_context_callback_registration_t s_adaptive_trigger_reg;
 
 bool any_connected()
 {
@@ -832,6 +837,18 @@ static void device_connected_cb(uni_hid_device_t* device) {
 #endif
 }
 
+bool connection_setup_active(int ignored_slot) {
+    for (int i = 0; i < CONFIG_BLUEPAD32_MAX_DEVICES; ++i) {
+        uni_hid_device_t* d = uni_hid_device_get_instance_for_idx(i);
+        // A DS4/DS5 virtual mouse shares its parent's link and never gets ready.
+        if (!d || i == ignored_slot || uni_hid_device_is_virtual_device(d)) continue;
+        const auto state = uni_bt_conn_get_state(&d->conn);
+        if (state != UNI_BT_CONN_STATE_DEVICE_NONE && state != UNI_BT_CONN_STATE_DEVICE_READY)
+            return true;
+    }
+    return false;
+}
+
 /** CYW43: resume OGX BLE advertising when no Classic (BR/EDR) gamepad remains connected. */
 static void ogxm_resume_ble_ads_if_no_acl_pad(int disconnected_idx) {
     if (!remote_bt_allowed()) return;
@@ -925,9 +942,18 @@ static btstack_timer_source_t s_bt_disconnect_reboot_timer;
 static bool s_bt_disconnect_reboot_pending = false;
 
 static void bt_disconnect_reboot_cb(btstack_timer_source_t* ts) {
-    (void)ts;
+#if defined(CONFIG_OGXM_NETWORK)
+    // Never reset during a flash write; retry once the update has finished.
+    if (FirmwareUpdate::active()) {
+        btstack_run_loop_set_timer(ts, 1000);
+        btstack_run_loop_add_timer(ts);
+        return;
+    }
+#endif
     s_bt_disconnect_reboot_pending = false;
     if (!remote_bt_allowed()) return;
+    // Another controller took over in the meantime. Do not drop its input.
+    if (any_connected() || s_bt_quiet_for_usb_pending.load(std::memory_order_acquire)) return;
     printf("[BP32] Last Xbox BLE controller disconnected — restarting Pico for clean reconnect\n");
     board_api::reboot();
 }
@@ -939,6 +965,13 @@ static bool device_is_xbox_ble(const uni_hid_device_t* d) {
            d->hids_cid != 0 && d->hids_cid != 0xffff;
 }
 
+/** True from gap_connect() until the LE link exists; the handle is not valid yet. */
+static bool ble_connect_pending(const uni_hid_device_t* d) {
+    return d->conn.handle == UNI_BT_CONN_HANDLE_INVALID &&
+           d->conn.protocol == UNI_BT_CONN_PROTOCOL_BLE &&
+           uni_bt_conn_get_state(&d->conn) != UNI_BT_CONN_STATE_DEVICE_NONE;
+}
+
 /**
  * Drop LE links that never reached DEVICE_READY (stuck DIS/HIDS after USB suspend).
  * Classic ACL pads are left alone so 8BitDo Android/Switch can reconnect cleanly.
@@ -947,7 +980,15 @@ static void drop_incomplete_ble_slots(void) {
 #if defined(CONFIG_TARGET_PICO_W)
     for (uint8_t i = 0; i < CONFIG_BLUEPAD32_MAX_DEVICES; ++i) {
         uni_hid_device_t* d = uni_hid_device_get_instance_for_idx(static_cast<int>(i));
-        if (!d || d->conn.handle == UNI_BT_CONN_HANDLE_INVALID)
+        if (!d)
+            continue;
+        if (ble_connect_pending(d)) {
+            // No HCI disconnect event follows, so free the slot here.
+            uni_hid_device_disconnect(d);
+            uni_hid_device_delete(d);
+            continue;
+        }
+        if (d->conn.handle == UNI_BT_CONN_HANDLE_INVALID)
             continue;
         if (uni_bt_conn_get_state(&d->conn) == UNI_BT_CONN_STATE_DEVICE_READY)
             continue;
@@ -963,36 +1004,26 @@ static void drop_incomplete_ble_slots(void) {
 static void restore_bt_pairing_mode(int disconnected_idx);
 
 #if defined(CONFIG_EN_BLUETOOTH) && defined(CONFIG_TARGET_PICO_W)
-/** True while a BLE pad is connected but not yet DEVICE_READY (pairing / DIS / HIDS). */
-static bool any_ble_connect_in_progress() {
-    for (uint8_t i = 0; i < CONFIG_BLUEPAD32_MAX_DEVICES; ++i) {
-        uni_hid_device_t* d = uni_hid_device_get_instance_for_idx(static_cast<int>(i));
-        if (!d || d->conn.handle == UNI_BT_CONN_HANDLE_INVALID)
-            continue;
-        if (uni_bt_conn_get_state(&d->conn) == UNI_BT_CONN_STATE_DEVICE_READY)
-            continue;
-        if (gap_get_connection_type(d->conn.handle) == GAP_CONNECTION_LE)
-            return true;
-    }
-    return false;
-}
-
-static bool is_pairing_idle() {
+static bool is_pairing_idle(int disconnected_idx = -1) {
     if (!remote_bt_allowed()) return false;
 #if defined(CONFIG_EN_USB_HOST)
+    /* Wired input owns the radio from attach, before the pad is mounted. Scans
+     * during that window break enumeration (#47). */
+    if (s_bt_quiet_for_usb_pending.load(std::memory_order_acquire))
+        return false;
     if (board_api::usb::host_any_pad_mounted())
         return false;
 #endif
-    /* Mid HOGP discovery still looks "disconnected" to bt_devices_[], but scans
-     * must stay off or Triton's HIDS discovery never finishes. */
-    if (any_ble_connect_in_progress())
+    /* A link in setup still looks "disconnected" to bt_devices_[], but scans must
+     * stay off or HIDS discovery (BLE) and paging (Classic) never finish. */
+    if (connection_setup_active(disconnected_idx))
         return false;
     return !any_connected();
 }
 
 /** Restart BR/LE scans when idle; no-op if a pad or wired host controller is active. */
 static void ensure_idle_pairing_scans(int disconnected_idx) {
-    if (!is_pairing_idle())
+    if (!is_pairing_idle(disconnected_idx))
         return;
     maybe_restart_bredr_inquiry_after_disconnect(disconnected_idx);
     maybe_restart_ble_scan_after_disconnect(disconnected_idx);
@@ -1086,9 +1117,10 @@ static void device_disconnected_cb(uni_hid_device_t* device) {
     if (idx < static_cast<int>(MAX_GAMEPADS)) {
         s_bt_disconnect_combo_grace_until_ms[idx] = 0;
         s_ps4_rumble_ok_ms[idx] = 0;
-        prev_touchpad_clicked_[idx] = false;
-        pending_adaptive_trigger_send_[idx] = false;
     }
+    adaptive_trigger_enabled_[idx] = false;
+    prev_touchpad_clicked_[idx] = false;
+    pending_adaptive_trigger_send_[idx] = false;
     /* Never clear PadIn for an OGX slot owned by USB (BT idx often equals USB pad 0). */
     const int out_for_reset = bp32_get_gamepad_output_idx(device);
     const int pad_for_reset =
@@ -1312,7 +1344,7 @@ static uni_error_t device_ready_cb(uni_hid_device_t* device) {
 
     // PS5: start with adaptive triggers off; touchpad click toggles them.
     if (device->controller_type == CONTROLLER_TYPE_PS5Controller) {
-        adaptive_trigger_enabled_[pad_idx] = false;
+        adaptive_trigger_enabled_[idx] = false;
         ds5_adaptive_trigger_effect_t off = ds5_new_adaptive_trigger_effect_off();
         ds5_set_adaptive_trigger_effect(device, UNI_ADAPTIVE_TRIGGER_TYPE_LEFT, &off);
         ds5_set_adaptive_trigger_effect(device, UNI_ADAPTIVE_TRIGGER_TYPE_RIGHT, &off);
@@ -1348,6 +1380,25 @@ static void oob_event_cb(uni_platform_oob_event_t event, void* data) {
 #define BLUEPAD32_UART_LOG_INPUT 0
 #endif
 #endif
+
+/* Runs on the BTstack run loop after the report callback returns. BTstack is not
+ * safe to call from Core0, and sending inside the callback adds input lag. */
+static void send_pending_adaptive_triggers(void*) {
+    for (uint8_t i = 0; i < CONFIG_BLUEPAD32_MAX_DEVICES; ++i) {
+        if (!pending_adaptive_trigger_send_[i])
+            continue;
+        pending_adaptive_trigger_send_[i] = false;
+        uni_hid_device_t* device = uni_hid_device_get_instance_for_idx(static_cast<int>(i));
+        if (!device || !bt_devices_[i].connected ||
+            device->controller_type != CONTROLLER_TYPE_PS5Controller)
+            continue;
+        const ds5_adaptive_trigger_effect_t effect = adaptive_trigger_enabled_[i]
+            ? ds5_new_adaptive_trigger_effect_feedback(5, 4)
+            : ds5_new_adaptive_trigger_effect_off();
+        ds5_set_adaptive_trigger_effect(device, UNI_ADAPTIVE_TRIGGER_TYPE_LEFT, &effect);
+        ds5_set_adaptive_trigger_effect(device, UNI_ADAPTIVE_TRIGGER_TYPE_RIGHT, &effect);
+    }
+}
 
 static void controller_data_cb(uni_hid_device_t* device, uni_controller_t* controller) {
     s_diag_callbacks.fetch_add(1, std::memory_order_relaxed);
@@ -1652,41 +1703,24 @@ static void controller_data_cb(uni_hid_device_t* device, uni_controller_t* contr
     }
 #endif
 
-    // PS5: defer adaptive trigger send to main loop so callback never does l2cap_send (reduces input lag)
-    if (device->controller_type == CONTROLLER_TYPE_PS5Controller && idx >= 0 && idx < static_cast<int>(MAX_GAMEPADS)) {
-        bool touchpad_clicked = (uni_gp->misc_buttons & MISC_BUTTON_CAPTURE) != 0;
-        if (touchpad_clicked && !prev_touchpad_clicked_[idx]) {
-            adaptive_trigger_enabled_[idx] = !adaptive_trigger_enabled_[idx];
-            pending_adaptive_trigger_send_[idx] = true;
+    // PS5: queue the adaptive trigger update on this core's run loop.
+    if (device->controller_type == CONTROLLER_TYPE_PS5Controller &&
+        bt_slot >= 0 && bt_slot < CONFIG_BLUEPAD32_MAX_DEVICES) {
+        const bool touchpad_clicked = (uni_gp->misc_buttons & MISC_BUTTON_CAPTURE) != 0;
+        if (touchpad_clicked && !prev_touchpad_clicked_[bt_slot]) {
+            adaptive_trigger_enabled_[bt_slot] = !adaptive_trigger_enabled_[bt_slot];
+            pending_adaptive_trigger_send_[bt_slot] = true;
+            s_adaptive_trigger_reg.callback = send_pending_adaptive_triggers;
+            s_adaptive_trigger_reg.context = nullptr;
+            btstack_run_loop_execute_on_main_thread(&s_adaptive_trigger_reg);
         }
-        prev_touchpad_clicked_[idx] = touchpad_clicked;
+        prev_touchpad_clicked_[bt_slot] = touchpad_clicked;
     }
 }
 
 const uni_property_t* get_property_cb(uni_property_idx_t idx) 
 {
     return nullptr;
-}
-
-void process_pending_adaptive_triggers()
-{
-    for (uint8_t i = 0; i < MAX_GAMEPADS; ++i) {
-        if (!pending_adaptive_trigger_send_[i])
-            continue;
-        pending_adaptive_trigger_send_[i] = false;
-        uni_hid_device_t* device = uni_hid_device_get_instance_for_idx(static_cast<int>(i));
-        if (!device || device->controller_type != CONTROLLER_TYPE_PS5Controller)
-            continue;
-        if (adaptive_trigger_enabled_[i]) {
-            ds5_adaptive_trigger_effect_t on = ds5_new_adaptive_trigger_effect_feedback(5, 4);
-            ds5_set_adaptive_trigger_effect(device, UNI_ADAPTIVE_TRIGGER_TYPE_LEFT, &on);
-            ds5_set_adaptive_trigger_effect(device, UNI_ADAPTIVE_TRIGGER_TYPE_RIGHT, &on);
-        } else {
-            ds5_adaptive_trigger_effect_t off = ds5_new_adaptive_trigger_effect_off();
-            ds5_set_adaptive_trigger_effect(device, UNI_ADAPTIVE_TRIGGER_TYPE_LEFT, &off);
-            ds5_set_adaptive_trigger_effect(device, UNI_ADAPTIVE_TRIGGER_TYPE_RIGHT, &off);
-        }
-    }
 }
 
 uni_platform* get_driver() 
@@ -1736,7 +1770,11 @@ void set_remote_wifi_mode(bool active) {
         }
         for (unsigned i = 0; i < CONFIG_BLUEPAD32_MAX_DEVICES; ++i) {
             auto* device = uni_hid_device_get_instance_for_idx(static_cast<int>(i));
-            if (device && device->conn.handle != UNI_BT_CONN_HANDLE_INVALID) {
+            if (device && ble_connect_pending(device)) {
+                // Cancel it, or the controller connects while Wi-Fi owns input.
+                uni_hid_device_disconnect(device);
+                uni_hid_device_delete(device);
+            } else if (device && device->conn.handle != UNI_BT_CONN_HANDLE_INVALID) {
                 // This deliberate handoff must not schedule the legacy Xbox
                 // BLE recovery reboot, even if the user re-enables Bluetooth
                 // before the asynchronous disconnection event arrives.
@@ -1845,7 +1883,9 @@ void run_task(Gamepad(&gamepads)[MAX_GAMEPADS])
 {
     init(gamepads);
 #if defined(CONFIG_OGXM_NETWORK)
-    if (NetworkService::ready()) NetworkService::start_radio_poll();
+    // Also poll after a failed network start: this timer acknowledges profile
+    // changes, and Bluetooth reports stay gated until it does.
+    NetworkService::start_radio_poll();
 #endif
     /* uni_init has installed the run loop — safe for Core0 USB mux BT calls. */
     s_btstack_run_loop_ready.store(true, std::memory_order_release);

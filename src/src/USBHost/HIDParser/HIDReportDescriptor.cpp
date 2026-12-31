@@ -25,7 +25,6 @@
 #include "USBHost/HIDParser/HIDReportDescriptor.h"
 #include "USBHost/HIDParser/HIDReportDescriptorElements.h"
 #include "USBHost/HIDParser/HIDReportDescriptorUsages.h"
-#include <iostream>
 #include <vector>
 #include <memory>
 #include <stack>

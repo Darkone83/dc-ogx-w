@@ -7,13 +7,9 @@
 #if defined(CONFIG_OGXM_DEBUG)
 
 #include <string>
-#include <sstream>
-#include <iostream>
 #include <stdarg.h>
 
 #include "USBDevice/DeviceDriver/DeviceDriverTypes.h"
-
-std::ostream& operator<<(std::ostream& os, DeviceDriverType type);
 
 namespace ogxm_log {
     void init() __attribute__((weak));
@@ -24,12 +20,8 @@ namespace ogxm_log {
     //Don't use this directly, use the OGXM_LOG_HEX macro
     void log_hex(const uint8_t* data, size_t size);
 
-    template <typename T>
-    std::string to_string(const T& value) {
-        std::ostringstream stream;
-        stream << value;
-        return stream.str();
-    }
+    // Avoid <iostream> here: its locale tables cost more than 200 KB of flash.
+    std::string to_string(DeviceDriverType type);
 }
 
 #define OGXM_LOG ogxm_log::log

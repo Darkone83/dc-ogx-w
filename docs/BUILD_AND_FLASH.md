@@ -12,7 +12,7 @@ cmake --preset pico-w-2023
 cmake --build --preset pico-w-2023 --parallel
 ```
 
-Substitute `pico-w` for the official CYW43439-based Pico W. Do not reuse a configured build directory for the other board. Normal builds should also run using the VS Code **Compile** button after initial setup, with no separate PowerShell workaround script.
+The example builds for the ESP8285 clone. For an official board, use `pico-w` or `pico2-w` in both commands. Starting with 0.2.7, a fresh configuration with no board selection defaults to **Pico 2 W**. Each preset has its own build directory. Normal builds should also run using the VS Code **Compile** button after initial setup, with no separate PowerShell workaround script.
 
 ## Required firmware packager
 
@@ -22,13 +22,19 @@ The post-build command in `src/cmake/generated.cmake` uses:
 <repository>/src/tools/firmware/make_update.py
 ```
 
-The script is included in this repository. The normal build produces `dc-ogx-w-pico_w_2023.ogxw` or `dc-ogx-w-pico_w.ogxw` from the `.bin` and validates package compatibility. Keep the packaging step enabled; it is part of the standard Compile/build workflow.
+The script checks the linked `.bin` against the target board and creates the WebUI update package automatically. Each directory below also contains a `dc-ogx-w.uf2` for that board. Keep the UF2 files separate because all three use the same filename.
+
+| Board | Output directory | WebUI package |
+| --- | --- | --- |
+| Pico 2 W | `src/build/pico2-w/` | `dc-ogx-w-pico2_w.ogxw` |
+| Pico W | `src/build/pico-w/` | `dc-ogx-w-pico_w.ogxw` |
+| Pico W-2023 clone | `src/build/pico-w-2023/` | `dc-ogx-w-pico_w_2023.ogxw` |
 
 ## Artifacts and flashing
 
-- Standard presets: `src/build/pico-w-2023/` and `src/build/pico-w/`. PIO-USB host is **enabled by default** in this source tree.
+- All three standard presets enable the PIO-USB host by default.
 - Dedicated hardware-test presets: `pico-w-2023-pio` and `pico-w-pio`, with separate output directories. Both include the current PIO-USB integration; see [USB host](USB_HOST.md).
-- Initial install: RP2040 BOOTSEL and matching `.uf2` file.
+- For first installation or recovery, put the board in BOOTSEL mode and copy its matching `.uf2` file to the mounted USB drive.
 - Subsequent updates: matching `.ogxw` through the device WebUI.
 - The updater cannot update the separate legacy ESP8285 AT modem firmware.
 - Never interrupt the final flash-copy operation. BOOTSEL is the recovery route after a broken installation; there is no A/B fallback.

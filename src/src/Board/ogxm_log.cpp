@@ -4,36 +4,32 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
-#include <sstream>
-#include <iostream>
-#include <iomanip>
 #include <pico/mutex.h>
 
 #include "USBDevice/DeviceDriver/DeviceDriverTypes.h"
 #include "Board/ogxm_log.h"
 
-std::ostream& operator<<(std::ostream& os, DeviceDriverType type) {
+std::string ogxm_log::to_string(DeviceDriverType type) {
     switch (type) {
-        case DeviceDriverType::NONE:          os << "NONE"; break;
-        case DeviceDriverType::XBOXOG:        os << "XBOXOG"; break;
-        case DeviceDriverType::XBOXOG_SB:     os << "XBOXOG_SB"; break;
-        case DeviceDriverType::XBOXOG_XR:     os << "XBOXOG_XR"; break;
-        case DeviceDriverType::XINPUT:        os << "XINPUT"; break;
-        case DeviceDriverType::PS3:           os << "PS3"; break;
-        case DeviceDriverType::PS4:           os << "PS4"; break;
-        case DeviceDriverType::STEAM:         os << "STEAM"; break;
-        case DeviceDriverType::DINPUT:        os << "DINPUT"; break;
-        case DeviceDriverType::PSCLASSIC:     os << "PSCLASSIC"; break;
-        case DeviceDriverType::SWITCH:        os << "SWITCH"; break;
-        case DeviceDriverType::WIIU:          os << "WIIU"; break;
-        case DeviceDriverType::WII:           os << "WII"; break;
-        case DeviceDriverType::PS1PS2:        os << "PS1PS2"; break;
-        case DeviceDriverType::GAMECUBE:      os << "GAMECUBE"; break;
-        case DeviceDriverType::WEBAPP:        os << "WEBAPP"; break;
-        case DeviceDriverType::UART_BRIDGE:   os << "UART_BRIDGE"; break;
-        default:                              os << "UNKNOWN"; break;
+        case DeviceDriverType::NONE:          return "NONE";
+        case DeviceDriverType::XBOXOG:        return "XBOXOG";
+        case DeviceDriverType::XBOXOG_SB:     return "XBOXOG_SB";
+        case DeviceDriverType::XBOXOG_XR:     return "XBOXOG_XR";
+        case DeviceDriverType::XINPUT:        return "XINPUT";
+        case DeviceDriverType::PS3:           return "PS3";
+        case DeviceDriverType::PS4:           return "PS4";
+        case DeviceDriverType::STEAM:         return "STEAM";
+        case DeviceDriverType::DINPUT:        return "DINPUT";
+        case DeviceDriverType::PSCLASSIC:     return "PSCLASSIC";
+        case DeviceDriverType::SWITCH:        return "SWITCH";
+        case DeviceDriverType::WIIU:          return "WIIU";
+        case DeviceDriverType::WII:           return "WII";
+        case DeviceDriverType::PS1PS2:        return "PS1PS2";
+        case DeviceDriverType::GAMECUBE:      return "GAMECUBE";
+        case DeviceDriverType::WEBAPP:        return "WEBAPP";
+        case DeviceDriverType::UART_BRIDGE:   return "UART_BRIDGE";
+        default:                              return "UNKNOWN";
     }
-    return os;
 }
 
 namespace ogxm_log {
@@ -75,18 +71,16 @@ void log(const char* fmt, ...) {
 }
 
 void log_hex(const uint8_t* data, size_t size) {
-    std::ostringstream hex_stream;
-    hex_stream << std::hex << std::setfill('0');
-    int count = 0;
-    for (uint16_t i = 0; i < size; ++i) {
-        hex_stream << std::setw(2) << static_cast<int>(data[i]) << " ";
-        if (++count == 16) {
-            hex_stream << "\n";
-            count = 0;
-        }
+    std::string text;
+    text.reserve(size * 3 + size / 16 + 1);
+    for (size_t i = 0; i < size; ++i) {
+        char digits[4];
+        snprintf(digits, sizeof(digits), "%02x ", data[i]);
+        text += digits;
+        if (i % 16 == 15) text += '\n';
     }
-    hex_stream << "\n";
-    log(hex_stream.str());
+    text += '\n';
+    log(text);
 }
 
 } // namespace ogxm_log

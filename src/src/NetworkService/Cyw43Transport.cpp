@@ -2,6 +2,7 @@
 #include "NetworkService.h"
 #include "NetworkService/UdpDiscovery.h"
 #include "NetworkService/WifiScan.h"
+#include "Bluepad32/Bluepad32.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -51,6 +52,14 @@ char station_ip[16]{};
 const char* station_error = "";
 std::uint32_t station_due{};
 std::uint32_t station_reconnects{};
+// Every attempt scans the band on the radio that also carries controller input.
+// Back off while the network is unreachable instead of retrying at a fixed rate.
+constexpr std::uint32_t STATION_RETRY_MS = 20000;
+constexpr std::uint32_t STATION_RETRY_MAX_MS = 320000;
+constexpr std::uint32_t STATION_PAIRING_DEFER_MS = 30000;
+unsigned station_failures{};
+bool station_deferred{};
+std::uint32_t station_defer_until{};
 bool mdns_initialized{};
 bool mdns_ap{};
 bool mdns_sta{};
@@ -158,7 +167,14 @@ void poll_scan(std::uint32_t now) {
         // The public SDK completion signal is scan_active becoming false;
         // result_cb is not called with nullptr when the scan finishes.
         if (!cyw43_wifi_scan_active(&cyw43_state)) scan_cache.complete(now);
-        else if (due(now, scan_due)) scan_cache.fail("scan_timeout", now);
+        else if (due(now, scan_due)) {
+            // The driver clears this flag only on a "success" completion. An
+            // aborted scan reports another status, and the stale flag would
+            // block every later join, scan, and control lease until reboot.
+            // The hardware scan itself ends within a few seconds.
+            cyw43_state.wifi_scan_state = 0;
+            scan_cache.fail("scan_timeout", now);
+        }
         return;
     }
     if (phase != WifiScan::Phase::Queued || control_active || station_joining ||
@@ -167,8 +183,17 @@ void poll_scan(std::uint32_t now) {
     cyw43_wifi_scan_options_t options{};
     scan_cache.start();
     scan_due = now + SCAN_TIMEOUT_MS;
-    if (cyw43_wifi_scan(&cyw43_state, &options, nullptr, scan_result))
+    if (cyw43_wifi_scan(&cyw43_state, &options, nullptr, scan_result)) {
+        cyw43_state.wifi_scan_state = 0; // Set by the driver even if this call fails.
         scan_cache.fail("scan_start_failed", now);
+    }
+}
+
+std::uint32_t station_retry_delay() {
+    const std::uint32_t delay = std::min(STATION_RETRY_MS << std::min(station_failures, 4u),
+                                         STATION_RETRY_MAX_MS);
+    if (station_failures != UINT32_MAX) ++station_failures;
+    return delay;
 }
 
 void poll_station(std::uint32_t now) {
@@ -186,6 +211,7 @@ void poll_station(std::uint32_t now) {
         ap_restore_due = 0;
         station_joining = false;
         station_retry_pending = false;
+        station_failures = 0;
         station_error = "";
         std::memcpy(station_ip, address, sizeof(station_ip));
         if (!mdns_sta && (!mdns_sta_error[0] || changed)) mdns_sta = add_mdns(interface);
@@ -197,7 +223,7 @@ void poll_station(std::uint32_t now) {
         station_ip[0] = '\0';
         mdns_sta_confirmed = false;
         station_error = "station_disconnected";
-        station_due = now + 20000;
+        station_due = now + STATION_RETRY_MS;
         if (!ap_active) ap_restore_due = now + AP_RECOVERY_MS;
     }
     if (station_joining) {
@@ -208,7 +234,7 @@ void poll_station(std::uint32_t now) {
                             link == CYW43_LINK_NOIP ? "station_dhcp_timeout" :
                             link < 0 ? "station_join_failed" : "station_join_timeout";
             cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
-            station_due = now + 20000;
+            station_due = now + station_retry_delay();
             if (!ap_active && !ap_restore_due) ap_restore_due = now + AP_RECOVERY_MS;
         } else if (link == CYW43_LINK_NOIP) station_error = "station_waiting_for_address";
         return;
@@ -223,6 +249,17 @@ void poll_station(std::uint32_t now) {
     // Avoid repeated scans moving the shared radio away from an active AP
     // controller session. An idle UI or observer must not prevent joining.
     if (control_active) return;
+    // A join moves the radio off channel, which breaks pairing in progress. Wait
+    // for a bounded time so that a misbehaving controller can't block Wi-Fi.
+    if (!station_retry_pending && bluepad32::connection_setup_active()) {
+        if (!station_deferred) {
+            station_deferred = true;
+            station_defer_until = now + STATION_PAIRING_DEFER_MS;
+        }
+        if (!due(now, station_defer_until)) return;
+    }
+    station_deferred = false;
+    if (station_retry_pending) station_failures = 0;
     station_retry_pending = false;
     const bool encrypted = network_config.station_password[0] != '\0';
     if (station_reconnects != UINT32_MAX) ++station_reconnects;
@@ -231,7 +268,7 @@ void poll_station(std::uint32_t now) {
         encrypted ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_OPEN);
     station_joining = result == 0;
     station_error = station_joining ? "station_joining" : "station_join_failed";
-    station_due = now + (station_joining ? 25000 : 20000);
+    station_due = now + (station_joining ? 25000 : station_retry_delay());
 }
 
 // Keep the configuration SoftAP and its DHCP/HTTP endpoint available while
@@ -503,6 +540,10 @@ bool start(const Config &config, const Callbacks &sink) {
         } else if (tcp_bind(listener, IP_ANY_TYPE, 80) != ERR_OK) {
             last_error = "tcp_bind_failed";
         } else {
+            // Accepted sockets inherit this. At the default priority, lwIP aborts
+            // the quietest open socket to make room for a new SYN, so an extra
+            // browser connection could reset the controller stream.
+            tcp_setprio(listener, TCP_PRIO_MIN);
             tcp_pcb *listening = tcp_listen_with_backlog(listener, MAX_CONNECTIONS);
             if (listening)
                 listener = listening;

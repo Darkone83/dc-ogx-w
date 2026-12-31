@@ -194,12 +194,18 @@ if(DC_OGX_HAS_BLUETOOTH)
     # Runs in standard CMake regeneration; no extra preset or script.
     include("${CMAKE_CURRENT_LIST_DIR}/xbox_ble_security_gate.cmake")
     set(_dc_bluepad32_secure "${CMAKE_CURRENT_BINARY_DIR}/_deps/bluepad32-xbox-secure")
+    file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/xbox_nano_support.cmake" _nano_overlay_sha)
+    file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/ble_connect_recovery.cmake" _connect_overlay_sha)
     dc_ogx_prepare_xbox_ble_security(
         "${bluepad32_SOURCE_DIR}" "${_dc_bluepad32_secure}"
-        "86d2cb86fba1a5174b0a312667320a6c8a6c2b2e")
+        "86d2cb86fba1a5174b0a312667320a6c8a6c2b2e"
+        "${_nano_overlay_sha}:${_connect_overlay_sha}")
     # Xbox Nano BLE: patch the build-owned security-gated Bluepad32 overlay.
     include("${CMAKE_CURRENT_LIST_DIR}/xbox_nano_support.cmake")
     dc_ogx_prepare_xbox_nano("${_dc_bluepad32_secure}")
+    # Cancel abandoned BLE connection attempts instead of wedging discovery.
+    include("${CMAKE_CURRENT_LIST_DIR}/ble_connect_recovery.cmake")
+    dc_ogx_prepare_ble_connect_recovery("${_dc_bluepad32_secure}")
     # CMakeLists.txt will add_subdirectory this verified source directory.
     set(DC_OGX_BLUEPAD32_SOURCE_DIR "${_dc_bluepad32_secure}")
 endif()

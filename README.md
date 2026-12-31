@@ -12,16 +12,16 @@
   <p><sub>PCB back and 3D-printed enclosure</sub></p>
 </div>
 
-**An RP2040-based controller adapter for the original Xbox and compatible USB output modes.** DC-OGX-W combines a self-hosted WebUI, Wi-Fi remote input, controller profiles, an optional 0.91-inch OLED, and an RGB status LED. The project builds on OGX-Mini and is maintained by **Darkone83 / Darkone Customs**.
+**A Pico W and Pico 2 W controller adapter for the original Xbox and compatible USB output modes.** DC-OGX-W combines a self-hosted WebUI, Wi-Fi remote input, controller profiles, an optional 0.91-inch OLED, and an RGB status LED. The project builds on OGX-Mini and is maintained by **Darkone83 / Darkone Customs**.
 
-**Firmware source version:** `0.2.6` in this repository snapshot. Check the board identity and firmware version of bundled images before flashing.
+**[Firmware 0.2.7 release notes](docs/DC-OGX-W-0.2.7-Release-Notes.md)** — The source on `main` is at 0.2.7. The images in [`firmware/`](firmware/) predate this update. Build from [`src/`](src/) or use a matching 0.2.7 package from [Releases](https://github.com/Darkone83/dc-ogx-w/releases) when available.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
 | [`src/`](src/) | **Firmware project root**: `CMakeLists.txt`, `CMakePresets.json`, `boards/`, `cmake/`, `src/` C++ source, embedded WebUI and runtime assets |
-| [`firmware/`](firmware/) | Supplied `.uf2` and board-specific `.ogxw` files for both variants; verify versions before release |
+| [`firmware/`](firmware/) | Prebuilt `.uf2` and board-specific `.ogxw` files for all three boards |
 | [`apps/Windows/bin/`](apps/Windows/bin/) | Supplied portable Windows companion executable |
 | [`apps/Windows/src/`](apps/Windows/src/) | Tauri 2 / Rust Windows companion source and build configuration |
 | [`apps/Python/`](apps/Python/) | Python remote and PySide6 GUI for Windows, Linux and macOS, with dependency bootstrap launchers |
@@ -38,7 +38,7 @@
 | Official Raspberry Pi Pico W | `pico-w` | CYW43439 Wi-Fi/Bluetooth | WebUI, desktop remote, supported Bluetooth controllers and PIO-USB host |
 | Official Raspberry Pi Pico 2 W | `pico2-w` | CYW43439 Wi-Fi/Bluetooth | WebUI, desktop remote, supported Bluetooth controllers and PIO-USB host; additional console support planned |
 
-Both use the RP2040's native USB connector for USB **device output**. Other accessory pins: **GP8** RGB LED, **GP14 SDA / GP15 SCL** I²C1 OLED, and **GP9 D+ / GP10 D−** for PIO-USB **host input**. Host input is translated controller data, not electrical USB passthrough.
+All three boards use their native USB connector for USB **device output**. Other accessory pins: **GP8** RGB LED, **GP14 SDA / GP15 SCL** I²C1 OLED, and **GP9 D+ / GP10 D−** for PIO-USB **host input**. Host input is translated controller data, not electrical USB passthrough.
 
 ## Build firmware
 
@@ -51,11 +51,11 @@ cmake --preset pico-w
 cmake --build --preset pico-w --parallel
 ```
 
-For the official Pico W use `pico-w` in both commands. The presets maintain separate build directories. Generated files should appear below `src/build/<preset>/` and include `dc-ogx-w.uf2` and `dc-ogx-w-<board>.ogxw` on successful packaging.
+The example builds for the official Pico W. For Pico 2 W use `pico2-w` in both commands. For the ESP8285 clone use `pico-w-2023`. The presets maintain separate build directories. A fresh configuration without a preset or explicit board defaults to Pico 2 W. Generated files should appear below `src/build/<preset>/` and include `dc-ogx-w.uf2` and `dc-ogx-w-<board>.ogxw` on successful packaging.
 
 **Firmware packager path:** `src/tools/firmware/make_update.py` (path relative to the **repository**). The CMake post-build step references `tools/firmware/make_update.py` relative to the firmware project root.
 
-First flash: put the RP2040 into **BOOTSEL** mode and copy the correct board's UF2 to the RP2040 mass-storage drive. Later firmware updates use the WebUI's `.ogxw` updater. That updater does **not** update the ESP8285's installed AT firmware. An interrupted final flash copy may require BOOTSEL recovery—there is no automatic A/B rollback. See [build and flashing](docs/BUILD_AND_FLASH.md).
+For the first flash, put the board into **BOOTSEL** mode and copy its matching UF2 to the mounted USB drive. Later firmware updates use the WebUI's `.ogxw` updater. That updater does **not** update the ESP8285's installed AT firmware. An interrupted final flash copy may require BOOTSEL recovery—there is no automatic A/B rollback. See [build and flashing](docs/BUILD_AND_FLASH.md).
 
 ## WebUI and connected input
 

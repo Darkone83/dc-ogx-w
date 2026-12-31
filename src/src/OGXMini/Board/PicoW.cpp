@@ -375,7 +375,6 @@ static void gpio_device_process_cb(void* ctx) {
         for (uint8_t i = 0; i < MAX_GAMEPADS; ++i) {
             s_gpio_device_driver->process(i, _gamepads[i]);
         }
-        RadioBackend::process_adaptive_triggers();
     }
 }
 
@@ -656,7 +655,6 @@ void pico_w::run() {
             device_driver->process(i, output);
             if (i == 0) RemoteControl::on_output_processed(output);
         }
-        RadioBackend::process_adaptive_triggers();
         NetworkService::service_display_from_core0(to_ms_since_boot(get_absolute_time()));
 #if defined(CONFIG_EN_USB_HOST)
         InputSlot::poll_perf_log();
