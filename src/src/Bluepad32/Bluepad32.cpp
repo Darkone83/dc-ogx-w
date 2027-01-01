@@ -1149,10 +1149,18 @@ static void bt_disconnect_reboot_cb(btstack_timer_source_t* ts) {
         return;
     }
 #endif
+    // Wired input owns the adapter. Don't interrupt it, but don't forget the
+    // restart either: Bluetooth still needs it when the wired side lets go.
+    if (remote_bt_allowed() && !any_connected() &&
+        s_bt_quiet_for_usb_pending.load(std::memory_order_acquire)) {
+        watchdog_disable();
+        btstack_run_loop_set_timer(ts, 1000);
+        btstack_run_loop_add_timer(ts);
+        return;
+    }
     s_bt_disconnect_reboot_pending = false;
     // Another controller or Wi-Fi took over in the meantime. Do not drop its input.
-    if (!remote_bt_allowed() || any_connected() ||
-        s_bt_quiet_for_usb_pending.load(std::memory_order_acquire)) {
+    if (!remote_bt_allowed() || any_connected()) {
         watchdog_disable();
         return;
     }
@@ -1162,9 +1170,11 @@ static void bt_disconnect_reboot_cb(btstack_timer_source_t* ts) {
 
 /** Xbox Series / One S over BLE (HOGP) — in-place reconnect leaves HIDS/bond state bad. */
 static bool device_is_xbox_ble(const uni_hid_device_t* d) {
+    // Don't test hids_cid. Bluepad32 sets it to 0xffff before it reports the
+    // disconnect, so that test never matched and the restart never ran.
     return d != nullptr && d->vendor_id == 0x045eu &&
            d->controller_type == CONTROLLER_TYPE_XBoxOneController &&
-           d->hids_cid != 0 && d->hids_cid != 0xffff;
+           d->conn.protocol == UNI_BT_CONN_PROTOCOL_BLE;
 }
 
 /** True from gap_connect() until the LE link exists; the handle is not valid yet. */
@@ -1376,7 +1386,7 @@ static void device_disconnected_cb(uni_hid_device_t* device) {
      * reconnect but send no usable input until the adapter restarts.
      * Failed pair attempts must not reboot or we never stay in pairing mode.
      */
-    if (was_ready && (xbox_ble || DC_OGX_BT_RESTART_AFTER_DISCONNECT) && device->product_id != 0x0b4f && !s_bt_disconnect_reboot_pending) {
+    if (was_ready && (xbox_ble || DC_OGX_BT_RESTART_AFTER_DISCONNECT) && !s_bt_disconnect_reboot_pending) {
         s_bt_disconnect_reboot_pending = true;
         s_bt_disconnect_reboot_timer.process = bt_disconnect_reboot_cb;
         s_bt_disconnect_reboot_timer.context = nullptr;

@@ -92,6 +92,10 @@ static bool s_pio_usb_tuh_inited = false;
 static bool s_pico_w_usb_sof_hw_timer = false;
 static repeating_timer_t s_pico_w_usb_sof_timer;
 static bool s_bt_new_conn_off_for_usb = false;
+/** A device that never enumerates must not block Bluetooth until power-off. The same
+ *  limit as WiredHost on the ESP8285 board; normal enumeration takes under 2 s. */
+constexpr uint32_t USB_ENUMERATION_TIMEOUT_MS = 6000;
+static uint32_t s_bt_off_for_usb_since_ms = 0;
 /** Line high continuously since this time (valid while s_usb_line_debounce_armed). */
 static absolute_time_t s_usb_line_high_since;
 static bool s_usb_line_debounce_armed = false;
@@ -221,6 +225,7 @@ static void pico_w_pio_usb_bt_mux_tick() {
         if (!s_bt_new_conn_off_for_usb) {
             bluepad32::wired_usb_takeover_disconnect_bt();
             s_bt_new_conn_off_for_usb = true;
+            s_bt_off_for_usb_since_ms = to_ms_since_boot(get_absolute_time());
         }
         s_usb_unplug_debounce_armed = false;
     }
@@ -299,6 +304,7 @@ static void pico_w_pio_usb_bt_mux_tick() {
         if (!s_bt_new_conn_off_for_usb) {
             bluepad32::wired_usb_takeover_disconnect_bt();
             s_bt_new_conn_off_for_usb = true;
+            s_bt_off_for_usb_since_ms = to_ms_since_boot(get_absolute_time());
         }
         // main() already called flash_safe_execute_core_init() on Core0; do not call from Core1 BT timer (deadlock risk).
         hm.initialize(_gamepads);
@@ -338,6 +344,15 @@ static void pico_w_pio_usb_bt_mux_tick() {
             PioHostFrame::HostTaskScope scope;
             hm.send_feedback();
         }
+    }
+
+    /* Nothing finished enumerating: noise on D+/D- or a charge-only device. Give the
+     * radio back. The host stays up, so a real attach still takes over later. */
+    if (s_bt_new_conn_off_for_usb && !s_usb_was_configured && !hm.any_mounted() &&
+        !pico_w_tuh_any_device_configured() &&
+        to_ms_since_boot(get_absolute_time()) - s_bt_off_for_usb_since_ms >= USB_ENUMERATION_TIMEOUT_MS) {
+        printf("[USB HOST] no device enumerated in 6 s; releasing Bluetooth\n");
+        pico_w_usb_release_input();
     }
 
     /* A live configured controller retains wired ownership. An initialized
