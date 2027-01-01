@@ -6,7 +6,9 @@
 #include "USBHost/HostDriver/XInput/tuh_xinput/tuh_xinput.h"
 #include "USBHost/HostDriver/XInput/XboxOne.h"
 
-static constexpr uint32_t GUIDE_STALE_MS = 400u;  // clear Guide if no 0x07 packet this long (stuck/noise)
+// The host ACKs 0x07, so the pad sends it once per press and once per release.
+// This only recovers from a lost release; it must outlast any deliberate hold.
+static constexpr uint32_t GUIDE_STALE_MS = 10000u;
 
 void XboxOneHost::initialize(Gamepad& gamepad, uint8_t address, uint8_t instance, const uint8_t* report_desc, uint16_t desc_len)
 {
@@ -63,15 +65,8 @@ void XboxOneHost::process_report(Gamepad& gamepad, uint8_t address, uint8_t inst
 
     const XboxOne::InReport* in_report = reinterpret_cast<const XboxOne::InReport*>(report);
     // Clear Guide if we haven't seen a 0x07 packet in a while (stuck / noise)
-    bool guide_cleared = false;
     if (guide_pressed_ && (board_api::ms_since_boot() - last_guide_07_ms_) > GUIDE_STALE_MS) {
         guide_pressed_ = 0;
-        guide_cleared = true;
-    }
-    if (std::memcmp(&prev_in_report_ + 4, in_report + 4, 14) == 0 && !guide_cleared)
-    {
-        tuh_xinput::receive_report(address, instance);
-        return;
     }
 
     Gamepad::PadIn gp_in;

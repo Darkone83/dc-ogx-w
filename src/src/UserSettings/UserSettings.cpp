@@ -199,7 +199,7 @@ bool UserSettings::check_for_driver_change(Gamepad& gamepad)
     (void)gamepad;
     return false;  // Fixed output build: combos disabled
 #else
-    Gamepad::PadIn gp_in = gamepad.get_pad_in();
+    const Gamepad::PadIn gp_in = gamepad.peek_newest_pad_in();
     static uint32_t last_button_combo = 0;
     static uint8_t call_count = 0;
 
@@ -494,7 +494,7 @@ static constexpr unsigned INPUT_SOURCE_CHECK_COUNT = 2500 / 600;  /* 2.5s hold t
 
 bool UserSettings::check_for_input_source_change(Gamepad& gamepad)
 {
-    Gamepad::PadIn gp = gamepad.get_pad_in();
+    const Gamepad::PadIn gp = gamepad.peek_newest_pad_in();
     uint32_t combo = BUTTON_COMBO(gp.buttons, gp.dpad);
     static uint32_t last_combo = 0;
     static uint8_t hold_count = 0;

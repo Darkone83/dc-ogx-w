@@ -206,6 +206,17 @@ public:
                 bt_pad_read_index_, std::memory_order_acq_rel);
             if (published & BT_PAD_MAILBOX_DIRTY) {
                 bt_pad_read_index_ = published & BT_PAD_MAILBOX_INDEX_MASK;
+                bt_pad_peeked_ = true; // Supersedes any older peeked report.
+            } else {
+                // Defensive: exchange also transfers ownership if clean.
+                // reset_pad_in() takes the same mutex as this reader, so
+                // normally the dirty bit cannot clear between load/exchange.
+                bt_pad_read_index_ = published & BT_PAD_MAILBOX_INDEX_MASK;
+            }
+        }
+        if (bt_pad_peeked_) {
+            bt_pad_peeked_ = false;
+            {
                 const PadIn& p = bt_pending_pads_[bt_pad_read_index_];
                 if (pad_in_count_ < PAD_IN_QUEUE_SIZE) {
                     pad_in_queue_[pad_in_tail_] = p;
@@ -217,11 +228,6 @@ public:
                     pad_in_tail_ = (pad_in_tail_ + 1) % PAD_IN_QUEUE_SIZE;
                 }
                 new_pad_in_.store(true, std::memory_order_release);
-            } else {
-                // Defensive: exchange also transfers ownership if clean.
-                // reset_pad_in() takes the same mutex as this reader, so
-                // normally the dirty bit cannot clear between load/exchange.
-                bt_pad_read_index_ = published & BT_PAD_MAILBOX_INDEX_MASK;
             }
         }
         PadIn pad_in;
@@ -236,6 +242,31 @@ public:
             pad_in = last_pad_in_;
         }
         last_consumed_pad_in_ = pad_in;
+        mutex_exit(&pad_in_mutex_);
+        return pad_in;
+    }
+
+    /**
+     * Newest state from any source, without taking it from the device output.
+     * Background checks must use this instead of get_pad_in(): controllers that
+     * report only changes never repeat a release that another reader removed.
+     */
+    inline PadIn peek_newest_pad_in()
+    {
+        mutex_enter_blocking(&pad_in_mutex_);
+        if (bt_pad_middle_state_.load(std::memory_order_acquire) & BT_PAD_MAILBOX_DIRTY) {
+            const unsigned published = bt_pad_middle_state_.exchange(
+                bt_pad_read_index_, std::memory_order_acq_rel);
+            bt_pad_read_index_ = published & BT_PAD_MAILBOX_INDEX_MASK;
+            if (published & BT_PAD_MAILBOX_DIRTY) bt_pad_peeked_ = true;
+        }
+        PadIn pad_in = last_pad_in_;
+        if (bt_pad_peeked_) {
+            pad_in = bt_pending_pads_[bt_pad_read_index_];
+            new_pad_in_.store(true, std::memory_order_release);
+        } else if (pad_in_count_ > 0) {
+            pad_in = pad_in_queue_[(pad_in_tail_ + PAD_IN_QUEUE_SIZE - 1) % PAD_IN_QUEUE_SIZE];
+        }
         mutex_exit(&pad_in_mutex_);
         return pad_in;
     }
@@ -404,6 +435,7 @@ public:
         // Discard an unread publication without changing either core's
         // private index. Serialize reset with get_pad_in(), not the producer.
         bt_pad_middle_state_.fetch_and(BT_PAD_MAILBOX_INDEX_MASK, std::memory_order_acq_rel);
+        bt_pad_peeked_ = false;
         pad_in_head_ = 0;
         pad_in_tail_ = 0;
         pad_in_count_ = 0;
@@ -532,6 +564,7 @@ private:
     unsigned bt_pad_write_index_{0};               // Core1 only
     std::atomic<unsigned> bt_pad_middle_state_{1}; // shared index + dirty bit
     unsigned bt_pad_read_index_{2};                // Core0 only (under pad_in_mutex_)
+    bool bt_pad_peeked_{false}; // The read buffer holds an unread report (pad_in_mutex_).
     mutex_t pad_in_mutex_;
     mutex_t pad_out_mutex_;
     mutex_t chatpad_in_mutex_;

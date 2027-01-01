@@ -18,8 +18,10 @@ function(dc_ogx_fetch name repository revision required_file)
 endfunction()
 
 if(DC_OGX_HAS_BLUETOOTH)
+    # Same Bluepad32 and BTstack revisions as OGX-Mini 2026 master and develop.
+    set(DC_OGX_BLUEPAD32_REVISION "bd81534aec1ecbb6617a2dc3501169afa35a0400")
     dc_ogx_fetch(bluepad32 https://github.com/MegaCadeDev/bluepad32.git
-        86d2cb86fba1a5174b0a312667320a6c8a6c2b2e src/components/bluepad32/CMakeLists.txt)
+        "${DC_OGX_BLUEPAD32_REVISION}" src/components/bluepad32/CMakeLists.txt)
     # Match the OGX-Mini 2026 pinned BTstack revision exactly.
     set(DC_OGX_BTSTACK_REVISION "79c970b67d498c81f4ec4bb777a72da2531da8cb")
     dc_ogx_fetch(btstack https://github.com/MegaCadeDev/btstack.git
@@ -196,10 +198,20 @@ if(DC_OGX_HAS_BLUETOOTH)
     set(_dc_bluepad32_secure "${CMAKE_CURRENT_BINARY_DIR}/_deps/bluepad32-xbox-secure")
     file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/xbox_nano_support.cmake" _nano_overlay_sha)
     file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/ble_connect_recovery.cmake" _connect_overlay_sha)
+    include("${CMAKE_CURRENT_LIST_DIR}/ogx_mini_2026_bluepad32.cmake")
+    file(GLOB _ogx2026_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/patches/bluepad32/*.diff")
+    list(SORT _ogx2026_files)
+    set(_ogx2026_sha "")
+    foreach(_file IN LISTS _ogx2026_files ITEMS "${CMAKE_CURRENT_LIST_DIR}/ogx_mini_2026_bluepad32.cmake")
+        file(SHA256 "${_file}" _sha)
+        string(APPEND _ogx2026_sha "${_sha}")
+    endforeach()
+    string(SHA256 _ogx2026_sha "${_ogx2026_sha}")
     dc_ogx_prepare_xbox_ble_security(
         "${bluepad32_SOURCE_DIR}" "${_dc_bluepad32_secure}"
-        "86d2cb86fba1a5174b0a312667320a6c8a6c2b2e"
-        "${_nano_overlay_sha}:${_connect_overlay_sha}")
+        "${DC_OGX_BLUEPAD32_REVISION}"
+        "${_nano_overlay_sha}:${_connect_overlay_sha}:${_ogx2026_sha}")
+    dc_ogx_prepare_ogx_mini_2026_bluepad32("${_dc_bluepad32_secure}")
     # Xbox Nano BLE: patch the build-owned security-gated Bluepad32 overlay.
     include("${CMAKE_CURRENT_LIST_DIR}/xbox_nano_support.cmake")
     dc_ogx_prepare_xbox_nano("${_dc_bluepad32_secure}")

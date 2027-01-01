@@ -33,7 +33,7 @@ function(dc_ogx_verify_bluetooth_baseline bluepad32_path btstack_path)
         "hids_host_request_to_send_write_without_response(client);"
         "Xbox BLE HID control-point scheduler correction")
 
-    # Already merged into pinned Bluepad32 86d2cb86 (2026 upstream).
+    # Already merged into pinned Bluepad32 bd81534a (2026 upstream).
     dc_ogx_require_source_fragment(
         "${bluepad32_path}/src/components/bluepad32/include/uni.h"
         "#include \"parser/uni_hid_parser_ds4.h\""

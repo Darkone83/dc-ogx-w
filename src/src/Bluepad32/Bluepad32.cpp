@@ -5,6 +5,7 @@
 #include <pico/mutex.h>
 #include <pico/cyw43_arch.h>
 #include <pico/time.h>
+#include <hardware/watchdog.h>
 
 #include <btstack.h>
 #include <ble/gatt_client.h>
@@ -40,6 +41,19 @@ static std::atomic<uint32_t> s_diag_disconnect_reason{0}, s_diag_conn_handle{0xf
 static std::atomic<uint32_t> s_diag_vid{0}, s_diag_pid{0};
 static std::atomic<uint8_t> s_diag_name[25]{};
 static std::atomic<uint32_t> s_nano_ready_slots{0};
+// The disconnect reason must outlive the restart that follows a disconnect, or
+// the WebUI can never show it. Watchdog scratch 0-2 survive anything but power
+// loss; the SDK and boot ROM use only 4-7.
+static constexpr uint32_t DIAG_SAVED_MAGIC = 0xDC0B0000u;
+static uint32_t s_diag_saved_reason = 0, s_diag_saved_id = 0, s_diag_saved_seconds = 0;
+static void diag_load_saved_disconnect() {
+    if ((watchdog_hw->scratch[0] & 0xffff0000u) == DIAG_SAVED_MAGIC) {
+        s_diag_saved_reason = watchdog_hw->scratch[0] & 0xffu;
+        s_diag_saved_id = watchdog_hw->scratch[1];
+        s_diag_saved_seconds = watchdog_hw->scratch[2];
+    }
+    watchdog_hw->scratch[0] = 0;
+}
 namespace bluepad32 { bool nano_connected() { return s_nano_ready_slots.load(std::memory_order_acquire)!=0; } }
 // Read-only HIDS-host telemetry from the pinned BTstack C implementation.
 // Kinds: 1 HIDS ready, 2 CCCD request, 3 CCCD result,
@@ -230,6 +244,12 @@ static void diag_hci_event(uint8_t type, uint16_t, uint8_t* packet, uint16_t siz
         if (s_diag_stage.load(std::memory_order_relaxed) < DIAG_READY &&
             s_diag_fail.load(std::memory_order_relaxed) == FAIL_NONE)
             diag_failure(FAIL_EARLY_DISCONNECT, 0);
+        if (const uint32_t ready_ms = s_diag_ready_ms.load(std::memory_order_relaxed)) {
+            watchdog_hw->scratch[1] = (s_diag_vid.load(std::memory_order_relaxed) << 16) |
+                                      (s_diag_pid.load(std::memory_order_relaxed) & 0xffffu);
+            watchdog_hw->scratch[2] = (diag_now() - ready_ms) / 1000u;
+            watchdog_hw->scratch[0] = DIAG_SAVED_MAGIC | hci_event_disconnection_complete_get_reason(packet);
+        }
         diag_stage(DIAG_DISCONNECTED);
     } else if (event == HCI_EVENT_AUTHENTICATION_COMPLETE && size >= 5 &&
         hci_event_authentication_complete_get_connection_handle(packet) == s_diag_conn_handle.load(std::memory_order_relaxed)) {
@@ -275,6 +295,7 @@ static void diag_sm_event(uint8_t type, uint16_t, uint8_t* packet, uint16_t size
 
 #include "Bluepad32/Bluepad32.h"
 #include "Bluepad32/ClassicPairingDebug.h"
+#include "Bluepad32/ScanPolicy.h"
 #include "Board/board_api.h"
 #include "Board/ogxm_log.h"
 #if defined(CONFIG_OGXM_NETWORK)
@@ -392,6 +413,8 @@ static void bp32_disconnect_controller_and_joycon_partner(uni_hid_device_t* d) {
 static constexpr uint32_t FEEDBACK_TIME_MS = 250;
 static constexpr uint32_t LED_CHECK_TIME_MS = 500;
 /** Idle pairing health check — restarts BR/LE scan if they died during long USB suspend (e.g. 360 standby). */
+/* Search for new controllers only as hard as the free slots need (ScanPolicy.h). */
+static void apply_scan_policy(int exclude_idx, bool force = false);
 static constexpr uint32_t PAIRING_WATCHDOG_MS = 10000;
 /** If no HID input report reaches us for this long while "connected", the BT link is zombie
  *  (L2CAP stops delivering; OG Xbox then holds last USB report). Force disconnect so user can reconnect. */
@@ -415,6 +438,21 @@ static uint32_t s_last_bt_input_ms[CONFIG_BLUEPAD32_MAX_DEVICES]{};
  * existing Core1 feedback timer, without modifying upstream Bluepad32 code. */
 static bool s_bt_seen_hid_report[CONFIG_BLUEPAD32_MAX_DEVICES]{};
 static uint32_t s_xbox_ble_last_recovery_get_ms[CONFIG_BLUEPAD32_MAX_DEVICES]{};
+/* Xbox LE: set once reports arrive faster than the recovery GET can produce
+ * them, which proves that notifications work on this connection. */
+static uint8_t s_bt_fast_reports[CONFIG_BLUEPAD32_MAX_DEVICES]{};
+static uint32_t s_bt_slot_report_ms[CONFIG_BLUEPAD32_MAX_DEVICES]{};
+static uint32_t s_bt_slot_first_ms[CONFIG_BLUEPAD32_MAX_DEVICES]{};
+static bool s_bt_input_held[CONFIG_BLUEPAD32_MAX_DEVICES]{};
+static constexpr uint32_t XBOX_BLE_NOTIFY_GAP_MS = 150;
+static constexpr uint8_t XBOX_BLE_NOTIFY_PROOF = 2;
+/* Start+Select disconnect combo, measured in time: report rates range from a few
+ * per second (change-only pads) to about 800 per second (DualShock 4). Same 3 s as
+ * OGX-Mini 2026 and the mode combos, so that games can use Start+Back. */
+static constexpr uint32_t DISCONNECT_COMBO_MS = 3000;
+static constexpr uint32_t DISCONNECT_RESTART_WATCHDOG_MS = 3000;
+static bool s_disconnect_combo_down[CONFIG_BLUEPAD32_MAX_DEVICES]{};
+static uint32_t s_disconnect_combo_since_ms[CONFIG_BLUEPAD32_MAX_DEVICES]{};
 static uint32_t s_xbox_ble_ka_last_ms[CONFIG_BLUEPAD32_MAX_DEVICES]{};
 static uint32_t s_sw2_ble_ka_last_ms[CONFIG_BLUEPAD32_MAX_DEVICES]{};
 /** Ignore Start+Select disconnect combo for this long after connect (DS4 can glitch both on first reports). */
@@ -514,6 +552,9 @@ HidFlowStats hid_flow_stats(uint32_t now_ms) {
     r.pairing_state = s_diag_pairing_state.load(std::memory_order_relaxed);
     r.pairing_status = s_diag_pairing_status.load(std::memory_order_relaxed);
     r.pairing_reason = s_diag_pairing_reason.load(std::memory_order_relaxed);
+    r.saved_disconnect_reason = s_diag_saved_reason;
+    r.saved_disconnect_id = s_diag_saved_id;
+    r.saved_disconnect_seconds = s_diag_saved_seconds;
     r.disconnect_reason = s_diag_disconnect_reason.load(std::memory_order_relaxed);
     r.hids_setup_status = s_hids_setup_status.load(std::memory_order_relaxed);
     r.cccd_attempts = s_hids_cccd_attempts.load(std::memory_order_relaxed);
@@ -612,7 +653,8 @@ void set_rumble(uni_hid_device_t* bp_device, uint16_t length, uint8_t rumble_l, 
         case CONTROLLER_TYPE_SwitchProController:
         case CONTROLLER_TYPE_SwitchJoyConRight:
         case CONTROLLER_TYPE_SwitchJoyConLeft:
-            uni_hid_parser_switch_play_dual_rumble(bp_device, 0, length, rumble_l, rumble_r);
+            // Outlast the feedback period, or a long rumble stops and restarts on every tick.
+            uni_hid_parser_switch_play_dual_rumble(bp_device, 0, length + 100, rumble_l, rumble_r);
             break;
         case CONTROLLER_TYPE_Switch2ProController:
         case CONTROLLER_TYPE_Switch2JoyConRight:
@@ -639,6 +681,20 @@ static void send_feedback_cb(btstack_timer_source *ts)
         {
             continue;
         }
+        // A change-only pad sends nothing while the combo is held, so time it here.
+        if (s_disconnect_combo_down[i] &&
+            static_cast<uint32_t>(now_ms - s_disconnect_combo_since_ms[i]) >= DISCONNECT_COMBO_MS) {
+            s_disconnect_combo_down[i] = false;
+            bool allowed = remote_bt_allowed();
+#if defined(CONFIG_OGXM_NETWORK)
+            allowed = allowed && RemoteControl::physical_output_enabled();
+#endif
+            if (allowed) {
+                printf("[BP32] Disconnect combo detected, disconnecting slot %u\n", i);
+                bp32_disconnect_controller_and_joycon_partner(bp_device);
+                continue;
+            }
+        }
         // Change-only HID controllers are allowed to remain quiet. Connection
         // teardown belongs to the HCI link, not an eight-second input watchdog.
 #if defined(CONFIG_TARGET_PICO_W)
@@ -653,13 +709,18 @@ static void send_feedback_cb(btstack_timer_source *ts)
          * visible (COMMAND_DISALLOWED, no GET replies, etc.).
          *
          * This is a bounded fallback/diagnostic, not a claim of 60 Hz input
-         * and not a replacement for repairing missing notifications. */
+         * and not a replacement for repairing missing notifications.
+         *
+         * A held button also looks quiet. If notifications work, skip the GET
+         * while anything is held: its reply replaces the whole state, so a pad
+         * that answers with an idle report would release the button. */
         if (bp_device->vendor_id == 0x045eu && bp_device->product_id != 0x0b4f &&
             bp_device->controller_type == CONTROLLER_TYPE_XBoxOneController &&
             bp_device->conn.handle != UNI_BT_CONN_HANDLE_INVALID &&
             gap_get_connection_type(bp_device->conn.handle) == GAP_CONNECTION_LE &&
             bp_device->hids_cid != 0 && bp_device->hids_cid != 0xffff &&
             s_bt_seen_hid_report[i] && s_last_bt_input_ms[i] != 0 &&
+            !(s_bt_input_held[i] && s_bt_fast_reports[i] >= XBOX_BLE_NOTIFY_PROOF) &&
             static_cast<uint32_t>(now_ms - s_last_bt_input_ms[i]) >= 400u &&
             (s_xbox_ble_last_recovery_get_ms[i] == 0u ||
              static_cast<uint32_t>(now_ms - s_xbox_ble_last_recovery_get_ms[i]) >= 250u)) {
@@ -726,6 +787,7 @@ static void send_feedback_cb(btstack_timer_source *ts)
             }
         }
     }
+    apply_scan_policy(-1);  // Joy-Con pairing can complete after device_ready.
     if (feedback_timer_set_)
 	{
         btstack_run_loop_set_timer(ts, FEEDBACK_TIME_MS);
@@ -745,7 +807,13 @@ static void check_led_cb(btstack_timer_source *ts)
     const bool wired_host_pad = false;
 #endif
     /* Solid LED when a BT pad is connected or a wired USB host controller is active (Pico W mux). */
-    board_api::set_led((any_connected() || wired_host_pad) ? true : led_state);
+    /* Write only changes: the LED is on the CYW43, so each write uses the radio bus. */
+    static int led_shown = -1;
+    const int led = (any_connected() || wired_host_pad || led_state) ? 1 : 0;
+    if (led != led_shown) {
+        board_api::set_led(led != 0);
+        led_shown = led;
+    }
 
     btstack_run_loop_set_timer(ts, LED_CHECK_TIME_MS);
     btstack_run_loop_add_timer(ts);
@@ -881,6 +949,136 @@ static bool device_is_ble_hogp(const uni_hid_device_t* d) {
     return false;
 }
 
+static scan_policy::Scan s_scan_state = scan_policy::Scan::Full;
+
+/* Restart the periodic inquiry with new timing. gap_inquiry_stop() only asks the controller to
+ * leave periodic inquiry; gap_inquiry_periodic_start() refuses (COMMAND_DISALLOWED) until that is
+ * done, so the restart is retried from a timer until BTstack accepts it. */
+static btstack_timer_source_t s_inquiry_restart_timer;
+static uint8_t s_inquiry_restart_tries = 0;
+static uint16_t s_inquiry_min = scan_policy::kFullMinPeriod, s_inquiry_max = scan_policy::kFullMaxPeriod;
+
+static void inquiry_restart_cb(btstack_timer_source_t* ts)
+{
+    if (!remote_bt_allowed() || s_bt_quiet_for_usb_pending.load(std::memory_order_acquire))
+        return;
+    /* The search may have been turned off meanwhile (the other Joy-Con paired). */
+    if (s_scan_state == scan_policy::Scan::Off || !uni_bt_enable_new_connections_is_enabled())
+        return;
+    const uint8_t status = gap_inquiry_periodic_start(scan_policy::kInquiryLength, s_inquiry_max, s_inquiry_min);
+    if (status == ERROR_CODE_COMMAND_DISALLOWED && ++s_inquiry_restart_tries < 40) {
+        btstack_run_loop_set_timer(ts, 50);
+        btstack_run_loop_add_timer(ts);
+    }
+}
+
+static void restart_inquiry(uint16_t min_period, uint16_t max_period)
+{
+    s_inquiry_min = min_period;
+    s_inquiry_max = max_period;
+    uni_bt_set_gap_min_peridic_length(min_period);  // later starts by Bluepad32 use it too
+    uni_bt_set_gap_max_peridic_length(max_period);
+    gap_inquiry_stop();
+    btstack_run_loop_remove_timer(&s_inquiry_restart_timer);
+    s_inquiry_restart_tries = 0;
+    s_inquiry_restart_timer.process = inquiry_restart_cb;
+    btstack_run_loop_set_timer(&s_inquiry_restart_timer, 20);
+    btstack_run_loop_add_timer(&s_inquiry_restart_timer);
+}
+
+/* exclude_idx: a pad that is going away. force: apply again even if the state did not change
+ * (on every pad change: the Joy-Con code turns the search back on by itself for a lone Joy-Con). */
+static void apply_scan_policy(int exclude_idx, bool force)
+{
+#if defined(CONFIG_TARGET_PICO_W)
+    /* Wi-Fi control and wired input turn the whole search off themselves. */
+    if (!remote_bt_allowed() || s_bt_quiet_for_usb_pending.load(std::memory_order_acquire))
+        return;
+    bool used[MAX_GAMEPADS]{};
+    int outputs = 0;
+    bool classic = false, hogp = false;
+    for (int i = 0; i < CONFIG_BLUEPAD32_MAX_DEVICES; ++i) {
+        if (i == exclude_idx || !bt_devices_[i].connected)
+            continue;
+        uni_hid_device_t* d = uni_hid_device_get_instance_for_idx(i);
+        if (!d)
+            continue;
+        if (device_is_ble_hogp(d)) hogp = true;
+        else if (gap_get_connection_type(d->conn.handle) == GAP_CONNECTION_ACL) classic = true;
+        const int out = bp32_get_gamepad_output_idx(d);
+        if (out >= 0 && out < static_cast<int>(MAX_GAMEPADS) && !used[out]) {
+            used[out] = true;
+            ++outputs;
+        }
+    }
+    const bool awaiting = uni_hid_parser_switch_any_awaiting_partner();
+    const uint32_t now = to_ms_since_boot(get_absolute_time());
+
+    /* How long a slot has been open with pads connected; a pad going away restarts the count. */
+    static bool s_open = false;
+    static uint32_t s_open_since = 0;
+    if (exclude_idx >= 0)
+        s_open = false;
+    const bool open = awaiting || (outputs > 0 && outputs < static_cast<int>(MAX_GAMEPADS));
+    if (open && !s_open)
+        s_open_since = now;
+    s_open = open;
+    const scan_policy::Scan want = scan_policy::decide(outputs, MAX_GAMEPADS, awaiting, open ? now - s_open_since : 0);
+
+    const bool off_undone = want == scan_policy::Scan::Off && uni_bt_enable_new_connections_is_enabled();
+    if (want == s_scan_state && !force && !off_undone)
+        return;
+    const scan_policy::Scan previous = s_scan_state;
+    s_scan_state = want;
+
+    switch (want) {
+        case scan_policy::Scan::Off:
+            uni_bt_enable_new_connections_unsafe(false);  // stops BR/EDR inquiry and the BLE scan
+            uni_bt_bredr_scan_stop();                     // also when started outside that flag
+            uni_bt_le_scan_stop();
+            if (previous != scan_policy::Scan::Off)
+                printf("[BP32] Scan off: %d output slot(s) in use\n", outputs);
+            break;
+        case scan_policy::Scan::Reduced:
+        case scan_policy::Scan::Full: {
+            const bool reduced = want == scan_policy::Scan::Reduced;
+            gap_set_scan_parameters(0, reduced ? scan_policy::kReducedInterval : scan_policy::kFullInterval,
+                                    reduced ? scan_policy::kReducedWindow : scan_policy::kFullWindow);
+            const uint16_t min_period = reduced ? scan_policy::kReducedMinPeriod : scan_policy::kFullMinPeriod;
+            const uint16_t max_period = reduced ? scan_policy::kReducedMaxPeriod : scan_policy::kFullMaxPeriod;
+            if (outputs <= 0 && !awaiting) {
+                /* No pad: the pairing paths (restore_bt_pairing_mode) run the search. */
+                uni_bt_set_gap_min_peridic_length(min_period);
+                uni_bt_set_gap_max_peridic_length(max_period);
+                break;
+            }
+            if (!uni_bt_enable_new_connections_is_enabled())
+                uni_bt_enable_new_connections_unsafe(true);  // starts BR/EDR inquiry and the BLE scan
+            if (awaiting) {
+                /* Lone Joy-Con: BLE scan off (as its own path does), inquiry with this timing. */
+                uni_bt_le_scan_stop();
+                if (force || previous != want)
+                    restart_inquiry(min_period, max_period);
+            } else {
+                uni_bt_set_gap_min_peridic_length(min_period);
+                uni_bt_set_gap_max_peridic_length(max_period);
+                uni_bt_le_scan_stop();  // new parameters apply when the scan starts
+                if (!hogp)
+                    uni_bt_le_scan_start();
+                if (classic || hogp)
+                    uni_bt_bredr_scan_stop();  // as device_ready does with a pad connected
+            }
+            if (previous != want)
+                printf("[BP32] Scan %s\n", reduced ? "reduced" : "full");
+            break;
+        }
+    }
+#else
+    (void)exclude_idx;
+    (void)force;
+#endif
+}
+
 /** CYW43: periodic BR/EDR inquiry while a Classic ACL link is up can drop DS4/PS3 in ~1–2 s. */
 static void maybe_restart_bredr_inquiry_after_disconnect(int disconnected_idx) {
     if (!remote_bt_allowed()) return;
@@ -945,16 +1143,20 @@ static void bt_disconnect_reboot_cb(btstack_timer_source_t* ts) {
 #if defined(CONFIG_OGXM_NETWORK)
     // Never reset during a flash write; retry once the update has finished.
     if (FirmwareUpdate::active()) {
+        watchdog_disable();
         btstack_run_loop_set_timer(ts, 1000);
         btstack_run_loop_add_timer(ts);
         return;
     }
 #endif
     s_bt_disconnect_reboot_pending = false;
-    if (!remote_bt_allowed()) return;
-    // Another controller took over in the meantime. Do not drop its input.
-    if (any_connected() || s_bt_quiet_for_usb_pending.load(std::memory_order_acquire)) return;
-    printf("[BP32] Last Xbox BLE controller disconnected — restarting Pico for clean reconnect\n");
+    // Another controller or Wi-Fi took over in the meantime. Do not drop its input.
+    if (!remote_bt_allowed() || any_connected() ||
+        s_bt_quiet_for_usb_pending.load(std::memory_order_acquire)) {
+        watchdog_disable();
+        return;
+    }
+    printf("[BP32] Last controller disconnected — restarting Pico for clean reconnect\n");
     board_api::reboot();
 }
 
@@ -1059,9 +1261,10 @@ static void restore_bt_pairing_mode(int disconnected_idx) {
     led_timer_set_ = true;
     led_timer_.process = check_led_cb;
     led_timer_.context = nullptr;
-    btstack_run_loop_set_timer(&led_timer_, LED_CHECK_TIME_MS);
+    /* Don't set the LED here. This can run inside an HCI disconnect event, where the
+     * CYW43 LED command deadlocked the Bluetooth core (found in OGX-Mini 2026). */
+    btstack_run_loop_set_timer(&led_timer_, 1);
     btstack_run_loop_add_timer(&led_timer_);
-    board_api::set_led(false);
 
 #if defined(CONFIG_EN_BLUETOOTH) && defined(CONFIG_TARGET_PICO_W)
     ensure_idle_pairing_scans(disconnected_idx);
@@ -1112,6 +1315,10 @@ static void device_disconnected_cb(uni_hid_device_t* device) {
     s_xbox_ble_ka_last_ms[idx] = 0;
     s_sw2_ble_ka_last_ms[idx] = 0;
     s_xbox_ble_last_recovery_get_ms[idx] = 0;
+    s_bt_fast_reports[idx] = 0;
+    s_bt_slot_report_ms[idx] = s_bt_slot_first_ms[idx] = 0;
+    s_bt_input_held[idx] = false;
+    s_disconnect_combo_down[idx] = false;
     /* Bluepad32 has two connection slots, but this build has one output pad.
      * Do not index output-pad state using a second Bluetooth slot. */
     if (idx < static_cast<int>(MAX_GAMEPADS)) {
@@ -1153,7 +1360,10 @@ static void device_disconnected_cb(uni_hid_device_t* device) {
            static_cast<unsigned>(device->hids_cid), static_cast<unsigned>(was_ready),
            static_cast<unsigned>(xbox_ble));
 
-    if (any_other_connected || !remote_bt_allowed())
+    if (!remote_bt_allowed())
+        return;
+    apply_scan_policy(idx, true);  // A slot is free again.
+    if (any_other_connected)
         return;
 
     /* Immediately show pairing mode (LED blink + BT scan). */
@@ -1162,19 +1372,26 @@ static void device_disconnected_cb(uni_hid_device_t* device) {
     /*
      * Xbox BLE needs a full reboot after a ready disconnect — bonded re-encryption /
      * leftover HIDS state otherwise leave the adapter frozen until unplug.
-     * Classic BT and non-Xbox BLE (8BitDo Android/Switch, DualShock, Joy-Con, etc.)
-     * reconnect in place; rebooting those on OG Xbox looks like a freeze.
+     * OGX-Mini 2026 now does the same for every controller: some Classic pads
+     * reconnect but send no usable input until the adapter restarts.
      * Failed pair attempts must not reboot or we never stay in pairing mode.
      */
-    if (was_ready && xbox_ble && device->product_id != 0x0b4f && !s_bt_disconnect_reboot_pending) {
+    if (was_ready && (xbox_ble || DC_OGX_BT_RESTART_AFTER_DISCONNECT) && device->product_id != 0x0b4f && !s_bt_disconnect_reboot_pending) {
         s_bt_disconnect_reboot_pending = true;
         s_bt_disconnect_reboot_timer.process = bt_disconnect_reboot_cb;
         s_bt_disconnect_reboot_timer.context = nullptr;
         btstack_run_loop_set_timer(&s_bt_disconnect_reboot_timer, 500);
         btstack_run_loop_add_timer(&s_bt_disconnect_reboot_timer);
-        printf("[BP32] Pairing mode on — Xbox BLE reboot in 500 ms for clean reconnect\n");
+#if defined(CONFIG_OGXM_NETWORK)
+        const bool updating = FirmwareUpdate::active();
+#else
+        const bool updating = false;
+#endif
+        // The timer above never fires if the Bluetooth core hangs during teardown.
+        if (!updating) watchdog_enable(DISCONNECT_RESTART_WATCHDOG_MS, true);
+        printf("[BP32] Pairing mode on — restart in 500 ms for clean reconnect\n");
     } else if (was_ready) {
-        printf("[BP32] Pairing mode on — Classic/non-Xbox-BLE reconnect without reboot\n");
+        printf("[BP32] Pairing mode on — reconnect without restart\n");
     }
 }
 
@@ -1350,11 +1567,8 @@ static uni_error_t device_ready_cb(uni_hid_device_t* device) {
         ds5_set_adaptive_trigger_effect(device, UNI_ADAPTIVE_TRIGGER_TYPE_RIGHT, &off);
     }
 
-    if (led_timer_set_) {
-        led_timer_set_ = false;
-        btstack_run_loop_remove_timer(&led_timer_);
-        board_api::set_led(true);
-    }
+    /* Stop the LE scan as well as the inquiry. The LED timer shows the new state. */
+    apply_scan_policy(-1, true);
     if (!feedback_timer_set_) {
         feedback_timer_set_ = true;
         feedback_timer_.process = send_feedback_cb;
@@ -1425,6 +1639,21 @@ static void controller_data_cb(uni_hid_device_t* device, uni_controller_t* contr
         printf("[BP32] FIRST GAMEPAD REPORT bt_slot=%d buttons=%04x dpad=%02x\n",
                bt_slot, static_cast<unsigned>(controller->gamepad.buttons),
                static_cast<unsigned>(controller->gamepad.dpad));
+    }
+    if (bt_slot >= 0 && bt_slot < CONFIG_BLUEPAD32_MAX_DEVICES) {
+        const uint32_t now = to_ms_since_boot(get_absolute_time());
+        if (s_bt_slot_first_ms[bt_slot] == 0) s_bt_slot_first_ms[bt_slot] = now;
+        // Skip the first second: the parser's own startup GET may still reply.
+        else if (now - s_bt_slot_first_ms[bt_slot] >= 1000u &&
+                 now - s_bt_slot_report_ms[bt_slot] < XBOX_BLE_NOTIFY_GAP_MS &&
+                 s_bt_fast_reports[bt_slot] < XBOX_BLE_NOTIFY_PROOF)
+            ++s_bt_fast_reports[bt_slot];
+        s_bt_slot_report_ms[bt_slot] = now;
+        const auto deflected = [](int32_t axis) { return axis > 128 || axis < -128; };
+        s_bt_input_held[bt_slot] = uni_gp->buttons || uni_gp->misc_buttons || uni_gp->dpad ||
+            uni_gp->brake > 32 || uni_gp->throttle > 32 ||
+            deflected(uni_gp->axis_x) || deflected(uni_gp->axis_y) ||
+            deflected(uni_gp->axis_rx) || deflected(uni_gp->axis_ry);
     }
     int idx = bp32_get_gamepad_output_idx(device);
     if (idx < 0)
@@ -1539,7 +1768,6 @@ static void controller_data_cb(uni_hid_device_t* device, uni_controller_t* contr
     if (uni_gp->misc_buttons & MISC_BUTTON_CAPTURE) gp_in.buttons |= gamepad->MAP_BUTTON_MISC;
 
     // Check for disconnect combo: Start+Select for most controllers, L3+R3 for OUYA (no Start/Select)
-    static uint32_t disconnect_combo_hold_time[MAX_GAMEPADS] = {0};
     const uint32_t now_cb = to_ms_since_boot(get_absolute_time());
     const bool combo_grace =
         (idx >= 0 && idx < MAX_GAMEPADS && now_cb < s_bt_disconnect_combo_grace_until_ms[idx]);
@@ -1552,19 +1780,18 @@ static void controller_data_cb(uni_hid_device_t* device, uni_controller_t* contr
 #if defined(CONFIG_OGXM_NETWORK)
     if (!RemoteControl::physical_output_enabled()) combo_pressed = false;
 #endif
-    if (combo_grace) {
-        disconnect_combo_hold_time[idx] = 0;
-    } else if (combo_pressed) {
-        disconnect_combo_hold_time[idx]++;
-        // Require combo to be held for ~500ms (assuming ~60Hz callback rate, ~30 frames)
-        if (disconnect_combo_hold_time[idx] >= 30) {
-            printf("[BP32] Disconnect combo detected, disconnecting controller %d\n", idx);
-            bp32_disconnect_controller_and_joycon_partner(device);
-            disconnect_combo_hold_time[idx] = 0;
-            return; // Don't process further input after disconnect
+    // LT+RT+Back+Start is the original Xbox in-game reset. Pass it through.
+    const bool left_trigger = uni_gp->brake > 512 || (uni_gp->buttons & BUTTON_TRIGGER_L);
+    const bool right_trigger = uni_gp->throttle > 512 || (uni_gp->buttons & BUTTON_TRIGGER_R);
+    if (left_trigger && right_trigger) combo_pressed = false;
+    if (bt_slot >= 0 && bt_slot < CONFIG_BLUEPAD32_MAX_DEVICES) {
+        if (combo_grace || !combo_pressed) {
+            s_disconnect_combo_down[bt_slot] = false;
+        } else if (!s_disconnect_combo_down[bt_slot]) {
+            // send_feedback_cb() disconnects after DISCONNECT_COMBO_MS.
+            s_disconnect_combo_down[bt_slot] = true;
+            s_disconnect_combo_since_ms[bt_slot] = now_cb;
         }
-    } else {
-        disconnect_combo_hold_time[idx] = 0;
     }
 
     // Normalize Bluepad's physical report before ANY user profile transform.
@@ -1767,6 +1994,7 @@ void set_remote_wifi_mode(bool active) {
         if (s_bt_disconnect_reboot_pending) {
             btstack_run_loop_remove_timer(&s_bt_disconnect_reboot_timer);
             s_bt_disconnect_reboot_pending = false;
+            watchdog_disable();
         }
         for (unsigned i = 0; i < CONFIG_BLUEPAD32_MAX_DEVICES; ++i) {
             auto* device = uni_hid_device_get_instance_for_idx(static_cast<int>(i));
@@ -1881,6 +2109,7 @@ void init(Gamepad(&gamepads)[MAX_GAMEPADS])
 
 void run_task(Gamepad(&gamepads)[MAX_GAMEPADS])
 {
+    diag_load_saved_disconnect();
     init(gamepads);
 #if defined(CONFIG_OGXM_NETWORK)
     // Also poll after a failed network start: this timer acknowledges profile

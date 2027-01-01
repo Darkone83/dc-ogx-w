@@ -246,7 +246,7 @@ static uint16_t att_read_callback(  hci_con_handle_t connection_handle,
 
         case Handle::GAMEPAD:
             if (buffer) {
-                pad_in = gamepads_.front()->get_pad_in();
+                pad_in = gamepads_.front()->peek_newest_pad_in();
                 std::memcpy(buffer, &pad_in, sizeof(Gamepad::PadIn));
             }
             return static_cast<uint16_t>(sizeof(Gamepad::PadIn));

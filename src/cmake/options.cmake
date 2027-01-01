@@ -195,6 +195,31 @@ if(DC_OGX_HAS_BLUETOOTH)
     else()
         add_compile_definitions(DC_OGX_XBOX_BLE_RETAIN_BOND=0)
     endif()
+
+    # OGX-Mini 2026 restarts after any working controller disconnects, because some
+    # Classic controllers reconnect but never send input until the adapter restarts.
+    option(DC_OGX_BT_RESTART_AFTER_DISCONNECT
+        "Restart after any Bluetooth controller disconnects; OFF restarts only for Xbox BLE" ON)
+    if(DC_OGX_BT_RESTART_AFTER_DISCONNECT)
+        add_compile_definitions(DC_OGX_BT_RESTART_AFTER_DISCONNECT=1)
+    else()
+        add_compile_definitions(DC_OGX_BT_RESTART_AFTER_DISCONNECT=0)
+    endif()
+
+    set(DC_OGX_BT_CLASSIC_SUPERVISION_MS 2000 CACHE STRING
+        "Radio silence in ms before a Bluetooth Classic link counts as lost")
+    if(NOT DC_OGX_BT_CLASSIC_SUPERVISION_MS MATCHES "^[1-9][0-9]*$" OR
+       DC_OGX_BT_CLASSIC_SUPERVISION_MS LESS 500 OR DC_OGX_BT_CLASSIC_SUPERVISION_MS GREATER 20000)
+        message(FATAL_ERROR "DC_OGX_BT_CLASSIC_SUPERVISION_MS must be 500-20000")
+    endif()
+
+    # OGX-Mini 2026 has no Wi-Fi. Turn this off to test Bluetooth on its own.
+    option(DC_OGX_WIFI_ENABLED "Start the SoftAP, station and WebUI on the CYW43 radio" ON)
+    if(DC_OGX_WIFI_ENABLED)
+        add_compile_definitions(DC_OGX_WIFI_ENABLED=1)
+    else()
+        add_compile_definitions(DC_OGX_WIFI_ENABLED=0)
+    endif()
 endif()
 
 string(LENGTH "${OGXM_WIFI_SSID_PREFIX}" _ssid_length)

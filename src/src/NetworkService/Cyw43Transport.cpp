@@ -259,6 +259,9 @@ void poll_station(std::uint32_t now) {
         if (!due(now, station_defer_until)) return;
     }
     station_deferred = false;
+    // A join scans every channel. Once one has failed, don't repeat it during
+    // play; the next attempt runs when the controller disconnects or on request.
+    if (!station_retry_pending && station_failures && bluepad32::any_connected()) return;
     if (station_retry_pending) station_failures = 0;
     station_retry_pending = false;
     const bool encrypted = network_config.station_password[0] != '\0';

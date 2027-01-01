@@ -17,8 +17,9 @@ namespace {
 
 VictrixGambitHost* g_active_gambit = nullptr;
 
-constexpr uint32_t kGuideStaleMs = 400u;
-constexpr uint32_t kGuideOrphanMs = 5000u;
+// 0x07 arrives once per edge after the ACK, so a shorter limit cuts off holds.
+constexpr uint32_t kGuideOrphanMs = 10000u;
+constexpr uint32_t kGuideStaleMs = kGuideOrphanMs;
 constexpr uint32_t kSubmitRetryMs = 15u;
 constexpr uint32_t kStatusPeriodMs = 1000u;
 constexpr uint8_t kMaxSubmitRetries = 40;

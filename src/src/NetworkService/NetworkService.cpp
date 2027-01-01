@@ -701,7 +701,7 @@ size_t network_json(char *output, size_t capacity) {
     // A compact, read-only diagnostic distinguishes lost HCI/HID reports from
     // a RemoteControl mailbox/calibration or Xbox USB output problem.
 #if defined(CONFIG_EN_BLUETOOTH)
-    char bt_flow[1280]{};
+    char bt_flow[1344]{};
 #else
     char bt_flow[1]{};
 #endif
@@ -715,7 +715,7 @@ size_t network_json(char *output, size_t capacity) {
                   "\"stage\":%lu,\"stage_age_ms\":%lu,\"ready_age_ms\":%lu,"
                   "\"failure\":%lu,\"error_code\":%lu,\"failure_age_ms\":%lu,"
                   "\"pairing_state\":%lu,\"pairing_status\":%lu,\"pairing_reason\":%lu,"
-                  "\"hci_reason\":%lu,"
+                  "\"hci_reason\":%lu,\"before_restart\":[%lu,%lu,%lu],"
                   "\"hids\":{\"setup\":%lu,\"cccd_try\":%lu,\"cccd_ack\":%lu,"
                   "\"cccd_ok\":%lu,\"cccd_errors\":%lu,\"cccd_req_status\":%lu,"
                   "\"cccd_status\":%lu,\"notify\":%lu,\"get_reply\":%lu,"
@@ -743,6 +743,9 @@ size_t network_json(char *output, size_t capacity) {
                   static_cast<unsigned long>(bt.pairing_status),
                   static_cast<unsigned long>(bt.pairing_reason),
                   static_cast<unsigned long>(bt.disconnect_reason),
+                  static_cast<unsigned long>(bt.saved_disconnect_reason),
+                  static_cast<unsigned long>(bt.saved_disconnect_id),
+                  static_cast<unsigned long>(bt.saved_disconnect_seconds),
                   static_cast<unsigned long>(bt.hids_setup_status),
                   static_cast<unsigned long>(bt.cccd_attempts),
                   static_cast<unsigned long>(bt.cccd_acks),

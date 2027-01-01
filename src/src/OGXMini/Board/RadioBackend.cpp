@@ -13,7 +13,9 @@ void run(Gamepad (&gamepads)[MAX_GAMEPADS]) {
     flash_safe_execute_core_init();
 #if defined(CONFIG_EN_BLUETOOTH)
     board_api::init_bluetooth();
+#if DC_OGX_WIFI_ENABLED
     NetworkService::start();
+#endif
     board_api::set_led(true);
     BLEServer::init_server(gamepads);
     // The 2026 BTstack loop owns its radio callbacks. NetworkService installs

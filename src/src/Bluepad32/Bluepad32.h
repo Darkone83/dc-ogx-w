@@ -23,6 +23,8 @@ namespace bluepad32 {
         uint32_t stage, stage_age_ms, ready_age_ms;
         uint32_t failure_kind, failure_code, failure_age_ms;
         uint32_t pairing_state, pairing_status, pairing_reason, disconnect_reason;
+        // Last controller lost before the previous restart; 0 after power-on.
+        uint32_t saved_disconnect_reason, saved_disconnect_id, saved_disconnect_seconds;
         uint32_t hids_setup_status, cccd_attempts, cccd_acks, cccd_ok, cccd_errors;
         uint32_t cccd_request_status, cccd_last_status;
         uint32_t notifications, get_results, last_origin, last_report_id;
